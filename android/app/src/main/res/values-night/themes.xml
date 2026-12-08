@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.PearConnect" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#3D9BFF</item>
+        <item name="android:colorPrimary">#3D9BFF</item>
+        <item name="android:statusBarColor">#0B0F17</item>
+        <item name="android:navigationBarColor">#0B0F17</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowBackground">@color/pc_bg</item>
+    </style>
+</resources>

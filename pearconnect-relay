@@ -1,0 +1,14 @@
+#!/usr/bin/python3 -I
+import argparse, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.home() / ".local/share/pearconnect"))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from pearconnect.relay_server import run_relay_cli
+
+p = argparse.ArgumentParser(prog="pearconnect-relay", description="PearConnect Cross-Network Relay Server")
+p.add_argument("--host", default="0.0.0.0")
+p.add_argument("--port", type=int, default=8765)
+p.add_argument("--cert", default="")
+p.add_argument("--key", default="")
+a = p.parse_args()
+run_relay_cli(host=a.host, port=a.port, cert=a.cert, key=a.key)

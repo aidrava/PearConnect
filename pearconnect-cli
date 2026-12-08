@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.home() / ".local/share/pearconnect"))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from pearconnect.cli import main
+sys.exit(main(sys.argv[1:]))

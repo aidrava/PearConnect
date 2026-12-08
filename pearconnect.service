@@ -1,0 +1,12 @@
+[Unit]
+Description=PearConnect Continuity Daemon
+After=graphical-session.target network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pearconnectd
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

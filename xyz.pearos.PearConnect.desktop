@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=PearConnect
+GenericName=Device Continuity
+Comment=Apple-inspired Continuity: Camera, Mic, PearDrop, FileSync, Messages, Health & Cross-Network Sync
+Exec=pearconnect
+Icon=xyz.pearos.PearConnect
+Terminal=false
+Categories=Network;Utility;
+Keywords=connect;continuity;airdrop;peardrop;camera;mic;sms;notifications;health;bluetooth;wifi;kdeconnect;
+StartupWMClass=xyz.pearos.PearConnect
+Actions=PearDrop;Camera;Messages;Settings;
+
+[Desktop Action PearDrop]
+Name=PearDrop & FileSync
+Exec=pearconnect --tab=files
+
+[Desktop Action Camera]
+Name=Continuity Camera & Mic
+Exec=pearconnect --tab=media
+
+[Desktop Action Messages]
+Name=Messages & Notifications
+Exec=pearconnect --tab=messages
+
+[Desktop Action Settings]
+Name=Continuity Settings
+Exec=pearconnect --tab=settings

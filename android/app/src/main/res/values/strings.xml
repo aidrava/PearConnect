@@ -1,0 +1,4 @@
+<resources>
+    <string name="accessibility_summary">Lets your desktop switch the hotspot and other phone settings</string>
+    <string name="accessibility_description">PearConnect uses Accessibility only when your paired desktop asks it to: it opens the Hotspot, Wi-Fi, Bluetooth, mobile data or airplane mode switch, taps it and goes back, and runs actions such as lock screen, screenshot, Home, Back and Recents. It does not read, store or send anything on your screen.</string>
+</resources>
