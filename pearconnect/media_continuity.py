@@ -256,12 +256,14 @@ class VirtualCameraBridge:
         w, h = _parse_resolution(self.output_resolution)
         cmd = [
             "gst-launch-1.0", "-q",
-            "fdsrc", "fd=0",
+            "fdsrc", "fd=0", "blocksize=262144",
             "!", *decoder,
             "!", "videoconvert",
             "!", "videoscale", "add-borders=true",
             "!", f"video/x-raw,format=YUY2,width={w},height={h},pixel-aspect-ratio=1/1",
-            "!", "v4l2sink", f"device={v4l2_dev}", "sync=false",
+            # Keep only the newest frame: a slow consumer must drop frames, not add delay.
+            "!", "queue", "max-size-buffers=1", "max-size-bytes=0", "max-size-time=0", "leaky=downstream",
+            "!", "v4l2sink", f"device={v4l2_dev}", "sync=false", "qos=false",
         ]
         try:
             self._gst_proc = subprocess.Popen(
@@ -704,6 +706,10 @@ class StreamReceiverServer:
         self.port = port
         self.server: asyncio.AbstractServer | None = None
         self._feed_queue: queue.Queue[tuple[int, str, bytes]] = queue.Queue(maxsize=16)
+        # Video: one slot holding the newest frame (older unsent frames are dropped).
+        self._video_slot: tuple[int, str, bytes] | None = None
+        self._video_cv = threading.Condition()
+        self._video_worker: threading.Thread | None = None
         self._worker_stop = threading.Event()
         self._feed_worker: threading.Thread | None = None
         self._writers: set[asyncio.StreamWriter] = set()
@@ -715,6 +721,10 @@ class StreamReceiverServer:
             target=self._feed_loop, name="pearconnect-media-feed", daemon=True
         )
         self._feed_worker.start()
+        self._video_worker = threading.Thread(
+            target=self._video_loop, name="pearconnect-video-feed", daemon=True
+        )
+        self._video_worker.start()
         try:
             self.server = await asyncio.start_server(
                 self._handle,
@@ -748,12 +758,39 @@ class StreamReceiverServer:
             ), return_exceptions=True)
         self._writers.clear()
         self._worker_stop.set()
+        with self._video_cv:
+            self._video_cv.notify_all()
         if self._feed_worker:
             await asyncio.to_thread(self._feed_worker.join, 1.0)
             self._feed_worker = None
+        if self._video_worker:
+            await asyncio.to_thread(self._video_worker.join, 1.0)
+            self._video_worker = None
+
+    def _video_loop(self) -> None:
+        while not self._worker_stop.is_set():
+            with self._video_cv:
+                while self._video_slot is None and not self._worker_stop.is_set():
+                    self._video_cv.wait(0.5)
+                item, self._video_slot = self._video_slot, None
+            if item is None:
+                continue
+            kind, device_id, payload = item
+            try:
+                self.camera.feed_frame(device_id, "h264" if kind == FRAME_VIDEO_H264 else "jpeg", payload)
+            except Exception:
+                LOGGER.exception("Error while feeding PearConnect video frame")
 
     def queue_frame(self, kind: int, device_id: str, payload: bytes) -> None:
         item = (kind, device_id, payload)
+        if kind == FRAME_VIDEO_JPEG:
+            # MJPEG frames are independent: replace any frame still waiting.
+            with self._video_cv:
+                if self._video_slot is not None:
+                    self.dropped_frames += 1
+                self._video_slot = item
+                self._video_cv.notify()
+            return
         try:
             self._feed_queue.put_nowait(item)
             return

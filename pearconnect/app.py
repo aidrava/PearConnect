@@ -1089,6 +1089,9 @@ class PearConnectWindow(Adw.ApplicationWindow):
         ("flashlight", "Flashlight", "weather-clear-symbolic"),
         ("dnd", "Do Not Disturb", "notifications-disabled-symbolic"),
         ("airplane", "Airplane Mode", "airplane-mode-symbolic"),
+        ("sensors_off", "Sensors Off", "sensors-proximity-symbolic"),
+        ("camera_access", "Camera Access", "camera-web-symbolic"),
+        ("mic_access", "Mic Access", "audio-input-microphone-symbolic"),
     )
     _PHONE_ACTIONS = (
         ("lock", "Lock"),
@@ -1166,9 +1169,11 @@ class PearConnectWindow(Adw.ApplicationWindow):
             access = bool(caps.get("accessibility"))
             supported = set(caps.get("toggles") or [])
             for key, row in self.phone_toggle_rows.items():
-                row.set_active(bool(state.get(key, False)))
-                # Hotspot falls back to a one-tap phone notification without accessibility.
-                ok = online and (key == "hotspot" or (access and (not supported or key in supported)))
+                row.set_active(bool(state.get(key, key in ("camera_access", "mic_access"))))
+                # Hotspot falls back to a one-tap phone notification without accessibility;
+                # camera/mic access also work over USB debugging (adb sensor_privacy).
+                ok = online and (key in ("hotspot", "camera_access", "mic_access")
+                                 or (access and (not supported or key in supported)))
                 row.set_sensitive(ok)
             actions = set(caps.get("actions") or [])
             for key, btn in self.phone_action_btns.items():

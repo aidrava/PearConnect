@@ -132,7 +132,7 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
         "kdeconnect.pair", "kdeconnect.ping", "kdeconnect.battery",
         "kdeconnect.connectivity_report", "kdeconnect.share.request",
         "kdeconnect.notification", "kdeconnect.notification.reply", "kdeconnect.notification.action",
-        "kdeconnect.notification.request", "kdeconnect.sms.messages", "kdeconnect.sms.request",
+        "kdeconnect.notification.request", "pearconnect.notification.open", "kdeconnect.sms.messages", "kdeconnect.sms.request",
         "kdeconnect.sms.request_conversations", "kdeconnect.sms.request_conversation",
         "kdeconnect.telephony", "kdeconnect.telephony.request_mute",
         "pearconnect.identity", "pearconnect.health", "pearconnect.health.request",
@@ -545,6 +545,13 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
                 ?: note("Turn on notification access to reply from your desktop")
             "kdeconnect.notification.action" -> PearNotificationListener.instance?.invokeAction(
                 payload.optString("key"), payload.optString("action"))
+            "pearconnect.notification.open" -> if (payload.optBoolean("calls")) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, android.provider.CallLog.Calls.CONTENT_URI)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) { note("Couldn't open the call log: ${e.message}") }
+            } else PearNotificationListener.instance?.open(payload.optString("key"))
+                ?: note("Turn on notification access so your desktop can open notifications")
             "pearconnect.notification.dismiss", "kdeconnect.notification.request" -> {
                 val key = payload.optString("id").ifEmpty { payload.optString("cancel") }
                 if (key.isNotEmpty()) PearNotificationListener.instance?.dismiss(key)
@@ -597,7 +604,15 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
     fun sendCapabilities() = broadcast("pearconnect.phone.capabilities", PhoneControls.capabilities(this))
 
     /** Phone's own Media switches changed: let the desktop mirror them. */
-    fun mediaPrefsChanged() = broadcast("pearconnect.media.config", MediaPrefs.toJson(this))
+    fun mediaPrefsChanged() {
+        // Turning "Phone sound" off must end a running capture, not just the next one.
+        if (!MediaPrefs.phoneAudio(this) && PhoneAudio.active) {
+            mediaStreamer.stopPhoneAudio()
+            PhoneAudio.release()
+            note("Phone sound sharing stopped")
+        }
+        broadcast("pearconnect.media.config", MediaPrefs.toJson(this))
+    }
 
     private fun reply(out: OutputStream, type: String, body: JSONObject) =
         workers.execute { try { send(out, type, body) } catch (_: Exception) {} }

@@ -252,6 +252,50 @@ class MainActivity : Activity() {
         }
         root.addView(mediaBox, params(bottom = 18))
 
+        // Sensors: Android's sensor-privacy switches, flipped through Quick Settings tiles.
+        root.addView(sectionLabel("Sensors"), params(bottom = 8))
+        val sensorBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cCard, 20f, stroke = cLine)
+        }
+        val sensorPrefs = getSharedPreferences("identity", MODE_PRIVATE)
+        listOf(
+            Triple("sensors_off", "Sensors Off", "Turn off all sensors (proximity, light, motion, camera, mic). Needs the developer tile: Developer options → Quick settings developer tiles → Sensors Off"),
+            Triple("camera_access", "Camera access", "Allow apps to use the camera (Android 12+)"),
+            Triple("mic_access", "Microphone access", "Allow apps to use the microphone (Android 12+)"),
+        ).forEachIndexed { i, (key, title, sub) ->
+            if (i > 0) sensorBox.addView(View(this).apply { setBackgroundColor(cLine) },
+                LinearLayout.LayoutParams(-1, 1).apply { marginStart = dp(16) })
+            val sw = android.widget.Switch(this)
+            sw.isChecked = sensorPrefs.getBoolean("sensor.$key", key != "sensors_off")
+            sw.isEnabled = key == "sensors_off" || Build.VERSION.SDK_INT >= 31
+            var reverting = false
+            sw.setOnCheckedChangeListener { _, on ->
+                if (reverting) return@setOnCheckedChangeListener
+                PhoneControls.handle(this, "this phone", org.json.JSONObject().put("toggle", key).put("enable", on)) { r ->
+                    runOnUiThread {
+                        if (r.optBoolean("ok")) sensorPrefs.edit().putBoolean("sensor.$key", on).apply()
+                        else {
+                            reverting = true; sw.isChecked = !on; reverting = false
+                            android.widget.Toast.makeText(this, r.optString("error", "Couldn't change $title"),
+                                android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            sensorBox.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(12), dp(14), dp(12))
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(text(title, 15f, cText, bold = true))
+                    addView(text(sub, 13f, cSub))
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(sw)
+            })
+        }
+        root.addView(sensorBox, params(bottom = 18))
+
         // Desktops
         root.addView(sectionLabel("Desktops"), params(bottom = 8))
         desktopsBox = LinearLayout(this).apply {

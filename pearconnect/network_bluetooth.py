@@ -342,6 +342,44 @@ def pair_and_connect_bluetooth(mac: str) -> tuple[bool, str]:
     return False, err_c or err_p or out_c or out_p or "Bluetooth pairing failed"
 
 
+A2DP_SOURCE_UUID = "0000110a-0000-1000-8000-00805f9b34fb"  # phone's role (DisconnectProfile takes the remote UUID)
+A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb"    # laptop's role, as MediaTransport1.UUID reports it
+
+
+def block_bt_media_audio(macs: list[str]) -> list[str]:
+    """Disconnect the A2DP (media audio) profile of these phones if BlueZ has it up, so Android
+    falls back to its own speaker. Leaves calls (HFP) and the PearConnect RFCOMM link alone.
+    Returns the MACs that were disconnected."""
+    want = {m.upper() for m in macs if m}
+    if not want:
+        return []
+    try:
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        objs = bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+                             "GetManagedObjects", None, None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+    except Exception:
+        return []
+    dropped: list[str] = []
+    for path, ifaces in objs.items():
+        dev = ifaces.get("org.bluez.Device1")
+        if not dev or str(dev.get("Address", "")).upper() not in want or not dev.get("Connected"):
+            continue
+        # A MediaTransport1 under the device = an A2DP/HFP audio link is up; only A2DP is dropped.
+        a2dp_up = any(p.startswith(path + "/") and "org.bluez.MediaTransport1" in i
+                      and str(i["org.bluez.MediaTransport1"].get("UUID", "")).lower() == A2DP_SINK_UUID
+                      for p, i in objs.items())
+        if not a2dp_up:
+            continue
+        try:
+            bus.call_sync("org.bluez", path, "org.bluez.Device1", "DisconnectProfile",
+                          GLib.Variant("(s)", (A2DP_SOURCE_UUID,)), None, Gio.DBusCallFlags.NONE, 5000, None)
+            dropped.append(str(dev["Address"]))
+        except Exception:
+            pass
+    return dropped
+
+
 class ProximityMonitor:
     """Monitors BlueZ devices and emits proximity events for Apple-style popup sheets."""
 

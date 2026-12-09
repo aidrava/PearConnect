@@ -96,6 +96,25 @@ def adb_devices() -> list[dict[str, str]]:
     return devices
 
 
+def adb_set_sensor_privacy(sensor: str, blocked: bool) -> tuple[bool, str]:
+    """Block/allow the phone's camera or microphone (Android 12+ sensor privacy) over USB
+    debugging. Uses the only authorized adb device; returns (ok, error)."""
+    adb = adb_executable()
+    if not adb or sensor not in ("camera", "microphone"):
+        return False, "adb unavailable"
+    ready = [d["serial"] for d in adb_devices() if d["state"] == "device"]
+    if len(ready) != 1:
+        return False, "Connect exactly one phone with USB debugging allowed"
+    try:
+        r = subprocess.run([adb, "-s", ready[0], "shell", "cmd", "sensor_privacy",
+                            "enable" if blocked else "disable", "0", sensor],
+                           capture_output=True, text=True, timeout=8, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    err = (r.stderr or r.stdout).strip()
+    return (r.returncode == 0 and "Exception" not in err), err.splitlines()[0] if err else ""
+
+
 def adb_forward_phone(serial: str) -> tuple[int | None, str]:
     """Forward a free localhost port to the PearConnect Android listener."""
     adb = adb_executable()

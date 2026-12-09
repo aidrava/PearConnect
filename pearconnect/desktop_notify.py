@@ -58,7 +58,12 @@ class DesktopNotifier:
             return
         GLib = self._GLib
         flat: list[str] = []
-        for key, label in actions or []:
+        acts = list(actions or [])
+        if not any(k == "default" for k, _ in acts):
+            # every popup is clickable: Plasma only reacts to a click when "default" is offered
+            # (an empty label keeps it out of the button row)
+            acts.insert(0, ("default", ""))
+        for key, label in acts:
             if key == "inline-reply" and not self.supports_inline_reply:
                 continue
             flat += [key, label]

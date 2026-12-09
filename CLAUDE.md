@@ -22,3 +22,7 @@
 - Desktop notifications need plasmashell running.
 - Android automation (hotspot/tiles) is device-specific; phone must be unlocked. Not yet verified on a real phone.
 - No tests yet.
+- Phone sound: a BT-paired phone also uses the laptop as an A2DP speaker (BlueZ audio-gateway profile), independent of PearConnect. Daemon `_bt_audio_guard_loop` drops A2DP (DisconnectProfile 0000110a) every 3 s for paired phones; opt out with setting `allow_bt_media_audio`. MediaTransport1.UUID reports the local role (110b).
+- Camera latency: MJPEG frames bypass the shared feed queue (single latest-frame slot + own thread); gst has a leaky 1-buffer queue; phone MediaSocket sets tcpNoDelay. Don't reintroduce buffering.
+- Sensor toggles (sensors_off, camera_access, mic_access): camera/mic go over adb `cmd sensor_privacy` when exactly one USB-debugging phone is attached, else the phone flips QS tiles via accessibility. "Sensors Off" is a developer QS tile only (no adb command).
+

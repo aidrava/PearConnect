@@ -22,6 +22,9 @@ object PhoneControls {
     private val main = Handler(Looper.getMainLooper())
     private val ACTIONS = listOf("lock", "screenshot", "notifications", "quick_settings", "home", "back", "recents", "power_dialog")
     @Volatile private var torchOn = false
+    private val SENSORS_OFF_LABELS = listOf("Sensors Off", "Sensors off")
+    private val CAMERA_ACCESS_LABELS = listOf("Camera access", "Camera Access", "Camera")
+    private val MIC_ACCESS_LABELS = listOf("Microphone access", "Mic access", "Microphone Access", "Microphone")
     private var torchWatched = false
 
     fun capabilities(ctx: Context): JSONObject {
@@ -30,7 +33,8 @@ object PhoneControls {
         if (torchCamera(ctx) != null) toggles.put("flashlight")
         if (a11y || Build.VERSION.SDK_INT < 29) toggles.put("wifi")
         if (a11y || Build.VERSION.SDK_INT < 33) toggles.put("bluetooth")
-        if (a11y) toggles.put("mobile_data").put("airplane")
+        if (a11y) toggles.put("mobile_data").put("airplane").put("sensors_off")
+        if (a11y && Build.VERSION.SDK_INT >= 31) toggles.put("camera_access").put("mic_access")
         if (a11y || dndGranted(ctx)) toggles.put("dnd")
         val actions = JSONArray()
         if (a11y) ACTIONS.filter { Build.VERSION.SDK_INT >= 28 || (it != "lock" && it != "screenshot") }.forEach { actions.put(it) }
@@ -107,6 +111,14 @@ object PhoneControls {
                 Route.Tile(listOf("Airplane mode", "Aeroplane mode", "Flight mode")),
                 Route.Screen(listOf(Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)), listOf("Airplane mode", "Aeroplane mode", "Flight mode"))),
                 enable, { Settings.Global.getInt(ctx.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1 }, done)
+                else done(needA11y)
+            // Sensor privacy has no public API: flip the Quick Settings tiles. "Sensors Off" is a developer
+            // tile (Developer options → Quick settings developer tiles); camera/mic access tiles are Android 12+.
+            "sensors_off" -> if (a11y != null) a11y.toggle(listOf(Route.Tile(SENSORS_OFF_LABELS)), enable, null, done)
+                else done(needA11y)
+            "camera_access" -> if (a11y != null) a11y.toggle(listOf(Route.Tile(CAMERA_ACCESS_LABELS)), enable, null, done)
+                else done(needA11y)
+            "mic_access" -> if (a11y != null) a11y.toggle(listOf(Route.Tile(MIC_ACCESS_LABELS)), enable, null, done)
                 else done(needA11y)
             else -> done(PearAccessibilityService.Result(false, error = "Unknown toggle $toggle"))
         }

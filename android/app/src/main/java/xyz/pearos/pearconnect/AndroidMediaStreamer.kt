@@ -540,6 +540,7 @@ class AndroidMediaStreamer(
                 init(null, arrayOf(trust), java.security.SecureRandom())
             }
             val tcp = Socket()
+            tcp.tcpNoDelay = true  // frames are flushed whole; Nagle + delayed ACK adds 40–200 ms per frame
             tcp.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
             tcp.soTimeout = HANDSHAKE_TIMEOUT_MS
             socket = contextTls.socketFactory.createSocket(tcp, host, port, true) as SSLSocket

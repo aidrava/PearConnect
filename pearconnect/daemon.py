@@ -41,6 +41,7 @@ from .network_bluetooth import (
     connect_wifi,
     list_bluetooth_devices,
     list_saved_wifi_profiles,
+    block_bt_media_audio,
     pair_and_connect_bluetooth,
     provision_wifi_network,
 )
@@ -58,6 +59,7 @@ from .protocol import (
     PKT_LOCK,
     PKT_NOTIFICATION,
     PKT_NOTIFICATION_REPLY,
+    PKT_PEAR_NOTIFICATION_OPEN,
     PKT_PAIR,
     PKT_PEAR_AIRDROP_OFFER,
     PKT_PEAR_AIRDROP_RESP,
@@ -111,6 +113,7 @@ from .transports import (
     adb_devices,
     adb_forward_phone,
     adb_remove_phone_tunnels,
+    adb_set_sensor_privacy,
     local_bluetooth_mac,
     local_ipv4_addresses,
     mesh_network_info,
@@ -211,6 +214,7 @@ class PearConnectDaemon:
         await self.transports.start()
         await self.stream_server.start()
         self.proximity.start()
+        self._bt_audio_task = asyncio.create_task(self._bt_audio_guard_loop())
         await self._start_ipc_server()
         self._register_dbus()
         self.notifier.start(self._loop)
@@ -228,6 +232,8 @@ class PearConnectDaemon:
             await asyncio.to_thread(adb_remove_phone_tunnels, serial, port)
         self._usb_forwards.clear()
         await self.proximity.stop()
+        if getattr(self, "_bt_audio_task", None):
+            self._bt_audio_task.cancel()
         for t in self._hotspot_tasks.values():
             t.cancel()
         self._hotspot_tasks.clear()
@@ -677,6 +683,11 @@ class PearConnectDaemon:
                                       else int(val) if isinstance(default, int) else str(val))
                 mrec.media_prefs = prefs
                 self.registry.upsert(mrec)
+                if not prefs["phone_audio"] and self.phone_audio.active_device == device_id:
+                    self.phone_audio.stop()
+                    await self._broadcast_event("phone_audio_status", {
+                        **self.phone_audio.status(), "device_id": device_id, "action": "stopped"})
+                await self._enforce_bt_audio()
                 await self._broadcast_event("device_updated", self._device_view(mrec))
             return
 
@@ -936,6 +947,23 @@ class PearConnectDaemon:
             prefs.update({k: v for k, v in rec.media_prefs.items() if k in DEFAULT_MEDIA_PREFS})
         return prefs
 
+    async def _enforce_bt_audio(self) -> None:
+        """Paired phones must not use the laptop as a Bluetooth speaker: that A2DP link plays the
+        phone's sound here even with "Phone sound" off (and doubles it when on). Drop it whenever
+        the phone (re)connects it; the PearConnect stream is the only phone-sound path."""
+        macs = [d.bt_mac for d in self.registry.devices.values()
+                if d.paired and d.bt_mac and not self.settings.get("allow_bt_media_audio", False)]
+        if macs:
+            await asyncio.to_thread(block_bt_media_audio, macs)
+
+    async def _bt_audio_guard_loop(self) -> None:
+        while True:
+            try:
+                await self._enforce_bt_audio()
+            except Exception:
+                pass
+            await asyncio.sleep(3.0)
+
     def _always_listed(self) -> tuple[bool, str]:
         paired = [d for d in self.registry.devices.values() if d.paired]
         if not paired:
@@ -1015,10 +1043,29 @@ class PearConnectDaemon:
         elif value == "silence":
             await self.transports.send_packet(did, build_packet("kdeconnect.telephony.request_mute", {}))
         elif value == "default":
-            exe = os.path.expanduser("~/.local/bin/pearconnect")
-            if os.path.exists(exe):
-                subprocess.Popen([exe, "--tab=messages"], stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            # A click does what tapping it on the phone does: open that app/chat (or the call
+            # log) on the phone. Desktop-only popups, or an unreachable phone, open PearConnect.
+            kind = ctx.get("kind", "")
+            sent = False
+            if kind == "notification" and ctx.get("key"):
+                sent = await self.transports.send_packet(did, build_packet(
+                    PKT_PEAR_NOTIFICATION_OPEN, {"key": ctx["key"]}))
+            elif kind == "call":
+                sent = await self.transports.send_packet(did, build_packet(
+                    PKT_PEAR_NOTIFICATION_OPEN, {"calls": True}))
+            if not sent:
+                tab = {"notification": "messages", "call": "messages"}.get(kind, "overview")
+                self._open_app(tab)
+
+    @staticmethod
+    def _open_app(tab: str) -> None:
+        exe = os.path.expanduser("~/.local/bin/pearconnect")
+        cmd = [exe, f"--tab={tab}"] if os.path.exists(exe) else [sys.executable, "-m", "pearconnect", f"--tab={tab}"]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError:
+            pass
 
     def _device_view(self, rec: DeviceRecord) -> dict[str, Any]:
         ts = self.transports.active_transports(rec.device_id)
@@ -1344,6 +1391,19 @@ class PearConnectDaemon:
             if toggle == "hotspot":
                 return await self.dispatch_rpc("request_hotspot", {
                     "device_id": did, "enable": bool(params.get("enable", True))})
+            if toggle in ("camera_access", "mic_access"):
+                # USB debugging: set sensor privacy directly; else the phone flips the QS tile.
+                enable = bool(params.get("enable", True))
+                ok, _err = await asyncio.to_thread(
+                    adb_set_sensor_privacy, "camera" if toggle == "camera_access" else "microphone", not enable)
+                if ok:
+                    rec = self.registry.get(did)
+                    if rec:
+                        rec.phone_state = {**rec.phone_state, toggle: enable}
+                        self.registry.upsert(rec)
+                    await self._broadcast_event("phone_toggle_result", {
+                        "device_id": did, "toggle": toggle, "action": "", "ok": True, "error": "", "state": enable})
+                    return {"ok": True, "via": "adb"}
             if toggle in PHONE_TOGGLES:
                 body = {"toggle": toggle, "enable": bool(params.get("enable", True))}
             elif action in PHONE_ACTIONS:
@@ -1374,6 +1434,7 @@ class PearConnectDaemon:
             ok = await self.transports.send_packet(did, build_packet(
                 PKT_PEAR_MEDIA_CONFIG, self._media_config_body(prefs)))
             await self._apply_device_listing()
+            await self._enforce_bt_audio()
             if "phone_audio" in params:
                 await self.dispatch_rpc("start_phone_audio" if prefs["phone_audio"]
                                         else "stop_phone_audio", {"device_id": did})

@@ -1,10 +1,12 @@
 package xyz.pearos.pearconnect
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.RemoteInput
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -79,6 +81,27 @@ class PearNotificationListener : NotificationListenerService() {
         val item = live[key] ?: return
         val action = item.actions.firstOrNull { it.title?.toString() == title } ?: return
         try { action.actionIntent.send() } catch (e: Exception) { engine.note("Action failed: ${e.message}") }
+    }
+
+    /** What tapping the notification on the phone does: fire its content intent (opens that
+     *  chat/page), else launch its app. Auto-cancel notifications are then removed, as a tap would. */
+    fun open(key: String) {
+        val sbn = live[key]?.sbn ?: try { activeNotifications?.firstOrNull { it.key == key } } catch (_: Exception) { null }
+            ?: return engine.note("That notification is gone")
+        val n = sbn.notification
+        val opts = if (Build.VERSION.SDK_INT >= 34) ActivityOptions.makeBasic()
+            .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+            .toBundle() else null
+        val opened = n.contentIntent?.let {
+            try { it.send(this, 0, null, null, null, null, opts); true } catch (_: Exception) { false }
+        } ?: false
+        if (!opened) {
+            val launch = packageManager.getLaunchIntentForPackage(sbn.packageName)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ?: return engine.note("Couldn't open ${appName(sbn.packageName)}")
+            try { startActivity(launch) } catch (e: Exception) { return engine.note("Couldn't open ${appName(sbn.packageName)}: ${e.message}") }
+        }
+        if (n.flags and Notification.FLAG_AUTO_CANCEL != 0) dismiss(key)
     }
 
     fun dismiss(key: String) {

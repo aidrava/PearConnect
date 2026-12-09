@@ -40,6 +40,7 @@ PKT_CLIPBOARD = "kdeconnect.clipboard"
 PKT_CLIPBOARD_CONNECT = "kdeconnect.clipboard.connect"
 PKT_NOTIFICATION = "kdeconnect.notification"
 PKT_NOTIFICATION_REPLY = "kdeconnect.notification.reply"
+PKT_PEAR_NOTIFICATION_OPEN = "pearconnect.notification.open"  # open what a notification points at, on the phone
 PKT_NOTIFICATION_ACTION = "kdeconnect.notification.action"
 PKT_FINDMYPHONE = "kdeconnect.findmyphone.request"
 PKT_MPRIS = "kdeconnect.mpris"
@@ -80,7 +81,8 @@ PKT_PEAR_MEDIA_CONFIG = "pearconnect.media.config"
 PKT_PEAR_PHONE_AUDIO_CTRL = "pearconnect.phone_audio.control"
 PKT_PEAR_PHONE_AUDIO = "pearconnect.phone_audio.audio"
 
-PHONE_TOGGLES = ("hotspot", "wifi", "bluetooth", "mobile_data", "flashlight", "dnd", "airplane")
+PHONE_TOGGLES = ("hotspot", "wifi", "bluetooth", "mobile_data", "flashlight", "dnd", "airplane",
+                 "sensors_off", "camera_access", "mic_access")
 PHONE_ACTIONS = ("lock", "screenshot", "notifications", "quick_settings", "home", "back",
                  "recents", "power_dialog")
 DEFAULT_MEDIA_PREFS = {
@@ -129,6 +131,7 @@ INCOMING_CAPABILITIES = [
 ]
 
 OUTGOING_CAPABILITIES = [
+    PKT_PEAR_NOTIFICATION_OPEN,
     PKT_PAIR,
     PKT_PING,
     PKT_BATTERY,
