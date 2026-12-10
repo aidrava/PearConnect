@@ -108,6 +108,25 @@ CSS = """
   background: #111215;
   border: 1px solid alpha(white, 0.12);
 }
+.pear-nav-tile {
+  border-radius: 7px;
+  min-width: 28px;
+  min-height: 28px;
+  color: white;
+}
+.pear-nav-tile image { color: white; }
+.pear-device-card {
+  border-radius: 14px;
+  padding: 10px 12px;
+  background: alpha(@card_bg_color, 0.8);
+  border: 1px solid alpha(@borders, 0.5);
+}
+.pear-nav-header {
+  font-size: 0.78em;
+  font-weight: 700;
+  opacity: 0.55;
+  margin: 12px 10px 4px 10px;
+}
 .pear-media-placeholder,
 .pear-media-placeholder label {
   color: rgba(255, 255, 255, 0.92);
@@ -174,6 +193,32 @@ def _ensure_daemon_running() -> bool:
     return False
 
 
+# (section, [(page name, title, icon, tile colour)]) — see docs/ui-spec.md
+NAV: list[tuple[str, list[tuple[str, str, str, str]]]] = [
+    ("", [("overview", "Home", "go-home-symbolic", "#8E8E93")]),
+    ("Communicate", [
+        ("messages", "Messages", "mail-message-new-symbolic", "#30D158"),
+        ("calls", "Calls", "call-start-symbolic", "#30D158"),
+        ("notifications", "Notifications", "preferences-system-notifications-symbolic", "#FF453A"),
+    ]),
+    ("Share", [
+        ("peardrop", "PearDrop", "document-send-symbolic", "#0A84FF"),
+        ("pearsync", "PearSync", "emblem-synchronizing-symbolic", "#5E5CE6"),
+        ("clipboard", "Clipboard", "edit-paste-symbolic", "#64D2FF"),
+    ]),
+    ("Continuity", [
+        ("camera", "Camera & Mic", "camera-web-symbolic", "#FF9F0A"),
+        ("sound", "Phone Sound", "audio-speakers-symbolic", "#FF375F"),
+        ("controls", "Phone Controls", "preferences-other-symbolic", "#8E8E93"),
+        ("network", "Network & Bluetooth", "network-wireless-symbolic", "#0A84FF"),
+    ]),
+    ("", [("settings", "Settings", "preferences-system-symbolic", "#8E8E93")]),
+]
+# Old tab names (--tab=…, daemon popups) → new pages.
+PAGE_ALIASES = {"files": "peardrop", "media": "camera", "netbt": "network"}
+OFFLINE_MSG = "Phone is offline. Plug it in over USB or join the same Wi-Fi."
+
+
 class PearConnectWindow(Adw.ApplicationWindow):
     """Main Apple Continuity-inspired PearConnect desktop window."""
 
@@ -189,80 +234,72 @@ class PearConnectWindow(Adw.ApplicationWindow):
 
         self.toasts = Adw.ToastOverlay()
         self.split = Adw.NavigationSplitView()
-        self.split.set_min_sidebar_width(275)
-        self.split.set_max_sidebar_width(340)
+        self.split.set_min_sidebar_width(270)
+        self.split.set_max_sidebar_width(320)
+        self._page_titles: dict[str, str] = {}
 
-        # ---- Sidebar
+        # ---- Sidebar: device card, categorised navigation, settings
         sb_page = Adw.NavigationPage(title=APP_NAME)
         sb_tv = Adw.ToolbarView()
         sb_hb = Adw.HeaderBar()
-        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Scan network & mesh")
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Look for devices")
         refresh_btn.connect("clicked", lambda *_: self._async_rpc("refresh", {}, lambda *_: self.reload_all()))
-        sb_hb.pack_start(refresh_btn)
-
-        settings_btn = Gtk.Button(icon_name="emblem-system-symbolic", tooltip_text="Continuity Settings")
-        settings_btn.connect("clicked", lambda *_: self.detail_stack.set_visible_child_name("settings"))
-        sb_hb.pack_end(settings_btn)
+        sb_hb.pack_end(refresh_btn)
         sb_tv.add_top_bar(sb_hb)
 
-        sb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
-                         margin_top=8, margin_bottom=10, margin_start=10, margin_end=10)
-        self.local_pill = Gtk.Label(label="Connecting to PearConnect…", xalign=0, ellipsize=3)
-        self.local_pill.add_css_class("pear-pill-badge")
+        sb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                         margin_top=4, margin_bottom=8, margin_start=8, margin_end=8)
+        sb_box.append(self._build_device_card())
+
+        self.nav_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, css_classes=["navigation-sidebar"])
+        self.nav_list.connect("row-selected", self._on_nav_selected)
+        self.nav_list.set_header_func(self._nav_header)
+        for section, items in NAV:
+            for name, title, icon, colour in items:
+                self.nav_list.append(self._nav_row(name, title, icon, colour, section))
+                self._page_titles[name] = title
+        sb_box.append(Gtk.ScrolledWindow(vexpand=True, child=self.nav_list,
+                                         hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.local_pill = Gtk.Label(label="Starting PearConnect…", xalign=0, ellipsize=3,
+                                    css_classes=["caption", "dim-label"], margin_start=6)
         sb_box.append(self.local_pill)
-
-        self.device_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        self.device_list.add_css_class("navigation-sidebar")
-        self.device_list.connect("row-selected", self.on_device_selected)
-        # Only as tall as the rows need; scrolls past ~5 rows instead of filling the sidebar.
-        sc = Gtk.ScrolledWindow(vexpand=False, propagate_natural_height=True,
-                                max_content_height=380, child=self.device_list,
-                                hscrollbar_policy=Gtk.PolicyType.NEVER)
-        sb_box.append(sc)
-
-        self.pair_count_lbl = Gtk.Label(label="", xalign=0, css_classes=["caption", "dim-label"])
-        sb_box.append(self.pair_count_lbl)
-
-        connect_btn = Gtk.Button(label="Connect a Device…", css_classes=["pill", "suggested-action"])
-        connect_btn.connect("clicked", self.show_connect_dialog)
-        sb_box.append(connect_btn)
 
         sb_tv.set_content(sb_box)
         sb_page.set_child(sb_tv)
         self.split.set_sidebar(sb_page)
 
-        # ---- Detail Area
-        det_page = Adw.NavigationPage(title="Continuity")
+        # ---- Content
+        self.det_page = Adw.NavigationPage(title="Home")
         det_tv = Adw.ToolbarView()
         det_hb = Adw.HeaderBar()
-        self.detail_stack = Adw.ViewStack()
-        self.switcher = Adw.ViewSwitcher(stack=self.detail_stack, policy=Adw.ViewSwitcherPolicy.WIDE)
-        det_hb.set_title_widget(self.switcher)
+        self.page_title = Adw.WindowTitle(title="Home", subtitle="")
+        det_hb.set_title_widget(self.page_title)
         det_tv.add_top_bar(det_hb)
+        self.detail_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
 
         self.banner_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
                                   margin_start=14, margin_end=14, margin_top=6)
         self.banner_box.set_visible(False)
+        self.offline_banner = Adw.Banner(title="Phone is offline. Plug it in over USB or join the same Wi-Fi.")
 
         det_root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        det_root.append(self.offline_banner)
         det_root.append(self.banner_box)
         det_root.append(self.detail_stack)
         det_tv.set_content(det_root)
-        det_page.set_child(det_tv)
-        self.split.set_content(det_page)
+        self.det_page.set_child(det_tv)
+        self.split.set_content(self.det_page)
 
         self._build_overview_page()
         self._build_files_page()
         self._build_media_page()
         self._build_messages_page()
+        self._build_calls_page()
+        self._build_clipboard_page()
         self._build_netbt_page()
         self._build_settings_page()
 
-        if initial_tab == "media":
-            initial_tab = "files"
-        self.detail_stack.set_visible_child_name(initial_tab if initial_tab in (
-            "overview", "files", "messages", "netbt", "settings"
-        ) else "overview")
+        self.show_page(initial_tab)
 
         self.toasts.set_child(self.split)
         self.set_content(self.toasts)
@@ -276,6 +313,146 @@ class PearConnectWindow(Adw.ApplicationWindow):
         GLib.timeout_add(3000, self._periodic_poll)
         GLib.timeout_add(120, self._preview_tick)
 
+    # ------------------------------------------------------------ navigation
+    def _add_page(self, name: str, widget: Gtk.Widget) -> None:
+        self.detail_stack.add_named(widget, name)
+
+    def _scrolled_prefs(self) -> Adw.PreferencesPage:
+        return Adw.PreferencesPage()
+
+    def show_page(self, name: str) -> None:
+        name = PAGE_ALIASES.get(name, name)
+        if name not in self._page_titles:
+            name = "overview"
+        row = self.nav_list.get_first_child()
+        while row:
+            if getattr(row, "_page", None) == name:
+                self.nav_list.select_row(row)
+                break
+            row = row.get_next_sibling()
+        self.detail_stack.set_visible_child_name(name)
+
+    def _on_nav_selected(self, _lb, row) -> None:
+        name = getattr(row, "_page", None)
+        if not name:
+            return
+        self.detail_stack.set_visible_child_name(name)
+        self.page_title.set_title(self._page_titles.get(name, ""))
+        self.det_page.set_title(self._page_titles.get(name, ""))
+        self.split.set_show_content(True)
+
+    def _nav_row(self, name: str, title: str, icon: str, colour: str, section: str) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row._page = name  # type: ignore[attr-defined]
+        row._section = section  # type: ignore[attr-defined]
+        box = Gtk.Box(spacing=10, margin_top=3, margin_bottom=3)
+        tile = Gtk.CenterBox(css_classes=["pear-nav-tile", f"pear-tile-{colour[1:].lower()}"],
+                             valign=Gtk.Align.CENTER, hexpand=False)
+        tile.set_center_widget(Gtk.Image(icon_name=icon, pixel_size=16))
+        box.append(tile)
+        box.append(Gtk.Label(label=title, xalign=0, hexpand=True, ellipsize=3))
+        row.set_child(box)
+        return row
+
+    @staticmethod
+    def _nav_header(row: Gtk.ListBoxRow, before: Gtk.ListBoxRow | None) -> None:
+        sec = getattr(row, "_section", "")
+        prev = getattr(before, "_section", None) if before else None
+        if before is not None and sec != prev:
+            hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            if sec:
+                hdr.append(Gtk.Label(label=sec.upper(), xalign=0, css_classes=["pear-nav-header"]))
+            else:
+                hdr.append(Gtk.Separator(margin_top=8, margin_bottom=8, margin_start=10, margin_end=10))
+            row.set_header(hdr)
+        else:
+            row.set_header(None)
+
+    def _build_device_card(self) -> Gtk.Widget:
+        """Selected phone: name, battery, connection pill. Click to switch or add devices."""
+        content = Gtk.Box(spacing=10)
+        self.card_icon = Gtk.Image(icon_name="phone-symbolic", pixel_size=30)
+        content.append(self.card_icon)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+        self.card_name = Gtk.Label(label="No device", xalign=0, ellipsize=3, css_classes=["heading"],
+                                   max_width_chars=18)
+        self.card_pill = Gtk.Label(label="Looking for devices…", xalign=0, halign=Gtk.Align.START,
+                                   ellipsize=3, css_classes=["pear-pill-badge", "pear-pill-gray"])
+        col.append(self.card_name)
+        col.append(self.card_pill)
+        content.append(col)
+        self.card_battery = Gtk.Label(label="", css_classes=["caption", "dim-label"], valign=Gtk.Align.START)
+        content.append(self.card_battery)
+        content.append(Gtk.Image(icon_name="pan-down-symbolic", css_classes=["dim-label"]))
+
+        pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8,
+                          margin_start=8, margin_end=8, width_request=280)
+        self.device_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, css_classes=["navigation-sidebar"])
+        self.device_list.connect("row-selected", self.on_device_selected)
+        pop_box.append(Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=320,
+                                          hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.device_list))
+        self.pair_count_lbl = Gtk.Label(label="", xalign=0, css_classes=["caption", "dim-label"], margin_start=4)
+        pop_box.append(self.pair_count_lbl)
+        connect_btn = Gtk.Button(label="Connect a Device…", css_classes=["pill", "suggested-action"])
+        connect_btn.connect("clicked", lambda b: (self.device_pop.popdown(), self.show_connect_dialog(b)))
+        pop_box.append(connect_btn)
+        self.device_pop = Gtk.Popover(child=pop_box)
+
+        btn = Gtk.MenuButton(child=content, popover=self.device_pop, css_classes=["flat", "pear-device-card"],
+                             tooltip_text="Switch or add a device", margin_bottom=6)
+        return btn
+
+    def _device_state(self, d: dict[str, Any] | None) -> tuple[str, str, str]:
+        """(pill text, pill css, offline reason) per docs/ui-spec.md."""
+        if not d:
+            return "No device", "pear-pill-gray", "No phone connected yet"
+        if d.get("online"):
+            active = [t.lower() for t in (d.get("active_transports") or [])]
+            t = next((x for x in ("usb", "lan", "mesh", "bluetooth", "relay") if x in active),
+                     (d.get("best_transport") or "lan").lower())
+            label = {"usb": "USB", "lan": "Wi-Fi", "mesh": "Wi-Fi", "bluetooth": "Bluetooth",
+                     "relay": "Relay"}.get(t, t.upper())
+            return f"Connected · {label}", "pear-pill-green", ""
+        if d.get("status") == "connecting":
+            return "Connecting…", "pear-pill-orange", ""
+        if not d.get("paired"):
+            return "Not paired", "pear-pill-gray", "not paired"
+        reason = d.get("offline_reason") or "phone not reachable"
+        return "Offline", "pear-pill-gray", reason
+
+    def _update_device_card(self, d: dict[str, Any] | None) -> None:
+        text, css, reason = self._device_state(d)
+        self.card_name.set_label((d or {}).get("name") or "No device")
+        self.card_pill.set_label(text)
+        self.card_pill.set_css_classes(["pear-pill-badge", css])
+        self.card_pill.set_tooltip_text(reason or None)
+        bat = ((d or {}).get("health") or {}).get("battery_level")
+        self.card_battery.set_label(f"{bat}%" if isinstance(bat, int) and bat >= 0 else "")
+        self.page_title.set_subtitle((d or {}).get("name") or "")
+        online = bool(d and d.get("online"))
+        self.offline_banner.set_title(
+            "Not paired yet. Open the device menu above to pair." if d and not d.get("paired")
+            else f"Phone is offline ({reason}). Plug it in over USB or join the same Wi-Fi." if d
+            else "No phone yet. Install PearConnect on your phone, then use Connect a Device.")
+        self.offline_banner.set_revealed(not online)
+
+    def _phone_ready(self) -> bool:
+        d = self._current_device()
+        if not d:
+            self.toast("Connect a phone first")
+            return False
+        if not d.get("paired"):
+            self.toast("Pair with this phone first")
+            return False
+        if not d.get("online"):
+            self.toast(OFFLINE_MSG)
+            return False
+        return True
+
+    def _empty(self, icon: str, title: str, desc: str = "") -> Adw.StatusPage:
+        return Adw.StatusPage(icon_name=icon, title=title, description=desc, vexpand=True,
+                              css_classes=["compact"])
+
     def toast(self, msg: str) -> None:
         self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(msg), timeout=4))
 
@@ -288,9 +465,16 @@ class PearConnectWindow(Adw.ApplicationWindow):
                 res = None
                 err = str(e)
             if cb:
-                GLib.idle_add(lambda: (cb(res, err), False)[1])
+                GLib.idle_add(self._run_cb, cb, res, err)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _run_cb(self, cb, res: Any, err: str | None) -> bool:
+        try:
+            cb(res, err)
+        except Exception as e:  # a UI callback must never take the window down
+            print(f"PearConnect UI callback failed: {e!r}", file=sys.stderr, flush=True)
+        return False
 
     def _start_boot(self) -> None:
         def work() -> None:
@@ -317,7 +501,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
                             except ValueError:
                                 continue
                             if "event" in msg:
-                                GLib.idle_add(lambda m=msg: (self._handle_event(m), False)[1])
+                                GLib.idle_add(self._run_cb, lambda m, _e: self._handle_event(m), msg, None)
                 except OSError:
                     time.sleep(2.0)
 
@@ -336,6 +520,8 @@ class PearConnectWindow(Adw.ApplicationWindow):
             self._show_proximity_banner(data)
         elif ev == "notification":
             self.reload_notifications()
+        elif ev == "calllog_updated":
+            self.reload_calls()
         elif ev == "sms_updated":
             self.reload_sms()
             if getattr(self, "selected_thread_id", ""):
@@ -364,7 +550,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
         return True
 
     def _preview_tick(self) -> bool:
-        if self.detail_stack.get_visible_child_name() == "files":
+        if self.detail_stack.get_visible_child_name() == "camera":
             self._async_rpc("camera_preview_jpeg", {}, self._apply_preview_jpeg)
         return True
 
@@ -508,6 +694,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
 
     def _refresh_selected_views(self) -> None:
         d = self._current_device()
+        self._update_device_card(d)
         if not d:
             self.hero_title.set_label("No Device Selected")
             self.hero_sub.set_label("Install PearConnect on your Android phone or connect on the same Wi-Fi.")
@@ -524,14 +711,9 @@ class PearConnectWindow(Adw.ApplicationWindow):
         code_txt = f" · Code {code}" if code else ""
         self.hero_sub.set_label(f"{model}{code_txt}")
 
-        if d.get("online"):
-            t = (d.get("best_transport") or "lan").upper()
-            all_t = ", ".join(x.upper() for x in (d.get("active_transports") or []))
-            self.hero_badge.set_label(f"Connected ({all_t or t})")
-            self.hero_badge.set_css_classes(["pear-pill-badge", "pear-pill-green"])
-        else:
-            self.hero_badge.set_label("Offline")
-            self.hero_badge.set_css_classes(["pear-pill-badge", "pear-pill-gray"])
+        text, css, _reason = self._device_state(d)
+        self.hero_badge.set_label(text)
+        self.hero_badge.set_css_classes(["pear-pill-badge", css])
 
         self.pair_btn.set_visible(not d.get("paired"))
         self.unpair_btn.set_visible(bool(d.get("paired")))
@@ -587,6 +769,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
 
         self.reload_notifications()
         self.reload_sms()
+        self.reload_calls()
 
     # -------------------------------------------------------------- Overview Page
 
@@ -643,7 +826,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
         box.append(hero)
 
         # Health Bento Grid
-        hdr = Gtk.Label(label="Device Health & Telemetry", xalign=0, css_classes=["title-4"])
+        hdr = Gtk.Label(label="Phone Status", xalign=0, css_classes=["title-4"])
         box.append(hdr)
         grid = Gtk.Grid(column_spacing=12, row_spacing=12, column_homogeneous=True)
 
@@ -669,7 +852,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
         c_sto, self.h_sto_val, self.h_sto_bar = card("Storage", "drive-harddisk-symbolic", with_bar=True)
         c_cpu, self.h_cpu_val, self.h_cpu_sub = card("Processor & Temp", "sensors-temperature-symbolic")
         c_net, self.h_net_val, self.h_net_sub = card("Signal & Network", "network-cellular-signal-excellent-symbolic")
-        c_mesh, self.h_mesh_val, self.h_mesh_sub = card("Continuity Links", "network-workgroup-symbolic")
+        c_mesh, self.h_mesh_val, self.h_mesh_sub = card("Connection", "network-workgroup-symbolic")
 
         grid.attach(c_bat, 0, 0, 1, 1)
         grid.attach(c_ram, 1, 0, 1, 1)
@@ -680,37 +863,39 @@ class PearConnectWindow(Adw.ApplicationWindow):
         box.append(grid)
 
         sc = Gtk.ScrolledWindow(vexpand=True, child=box)
-        self.detail_stack.add_titled_with_icon(sc, "overview", "Overview", "computer-symbolic")
+        self._add_page("overview", sc)
 
     # -------------------------------------------------------- PearDrop & FileSync
 
     def _build_files_page(self) -> None:
-        page = self.files_page = Adw.PreferencesPage()
-        dz_grp = Adw.PreferencesGroup(title="PearDrop", description="Instant AirDrop-style transfers over LAN, Mesh, or Relay")
+        page = Adw.PreferencesPage()
+        dz_grp = Adw.PreferencesGroup(title="Send to phone")
         dz = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["pear-dropzone"], halign=Gtk.Align.FILL)
         dz.append(Gtk.Image(icon_name="send-to-symbolic", pixel_size=36))
-        dz.append(Gtk.Label(label="Drop files anywhere here to send", css_classes=["title-4"]))
-        pick = Gtk.Button(label="Choose File to Send…", halign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
+        dz.append(Gtk.Label(label="Drop files here to send them to your phone", css_classes=["title-4"]))
+        pick = Gtk.Button(label="Choose Files…", halign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
         pick.connect("clicked", lambda *_: self._pick_and_send_file())
         dz.append(pick)
         dz_grp.add(dz)
         page.add(dz_grp)
+        self.tr_grp = Adw.PreferencesGroup(title="Transfers")
+        self.tr_rows: list[Gtk.Widget] = []
+        page.add(self.tr_grp)
+        self._add_page("peardrop", page)
 
-        self.fs_grp = Adw.PreferencesGroup(title="Continuous Folder Sync (PearSync)")
+        page = Adw.PreferencesPage()
+        self.fs_grp = Adw.PreferencesGroup(title="Synced folder",
+                                           description="Files in this folder stay the same on your PC and phone")
         self.fs_row = Adw.ActionRow(title="PearSync Folder", subtitle="~/PearSync")
         sync_now = Gtk.Button(label="Sync Now", valign=Gtk.Align.CENTER, css_classes=["pill"])
-        sync_now.connect("clicked", lambda *_: self._do_dev_rpc("trigger_filesync", {}, "FileSync started"))
+        sync_now.connect("clicked", lambda *_: self._do_dev_rpc("trigger_filesync", {}, "Syncing folder…"))
         open_fs = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Open folder")
         open_fs.connect("clicked", lambda *_: self._open_pearsync())
         self.fs_row.add_suffix(open_fs)
         self.fs_row.add_suffix(sync_now)
         self.fs_grp.add(self.fs_row)
         page.add(self.fs_grp)
-
-        self.tr_grp = Adw.PreferencesGroup(title="Recent &amp; Incoming Transfers")
-        self.tr_rows: list[Gtk.Widget] = []
-        page.add(self.tr_grp)
-        # Registered as the "Files & Camera" tab by _build_media_page, which appends to this page.
+        self._add_page("pearsync", page)
 
     def reload_transfers(self) -> None:
         self._async_rpc("list_transfers", {}, self._apply_transfers)
@@ -722,7 +907,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
             self.tr_grp.remove(r)
         self.tr_rows.clear()
         if not res:
-            empty = Adw.ActionRow(title="No transfers yet")
+            empty = Adw.ActionRow(title="No transfers yet", subtitle="Files you send or receive show up here")
             self.tr_grp.add(empty)
             self.tr_rows.append(empty)
             return
@@ -746,16 +931,16 @@ class PearConnectWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------- Camera & Mic Studio
 
     def _build_media_page(self) -> None:
-        page = self.files_page
-        prev_grp = Adw.PreferencesGroup(title="Continuity Camera &amp; Microphone")
+        page = Adw.PreferencesPage()
+        prev_grp = Adw.PreferencesGroup(title="Camera")
         frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["pear-preview-frame"], overflow=Gtk.Overflow.HIDDEN)
         frame.set_size_request(-1, 290)
         self.cam_preview = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, vexpand=True)
         self.cam_preview.set_visible(False)
         self.cam_placeholder = Adw.StatusPage(
             icon_name="camera-web-symbolic",
-            title="Continuity Camera Ready",
-            description="Use your phone's camera as a webcam in Chrome, Pafari, OBS, and Zoom",
+            title="Phone camera as webcam",
+            description="Works in any video app as “PearConnect Camera”",
             vexpand=True,
         )
         self.cam_placeholder.add_css_class("pear-media-placeholder")
@@ -792,10 +977,10 @@ class PearConnectWindow(Adw.ApplicationWindow):
         prev_grp.add(self.v4l2_row)
         page.add(prev_grp)
 
-        mic_grp = Adw.PreferencesGroup(title="Continuity Microphone")
-        mic_row = Adw.ActionRow(title="PearConnect Continuity Mic")
+        mic_grp = Adw.PreferencesGroup(title="Microphone")
+        mic_row = Adw.ActionRow(title="Phone microphone")
         self.mic_status_lbl = Gtk.Label(label="Inactive", xalign=0, css_classes=["caption", "dim-label"])
-        mic_row.set_subtitle("PipeWire virtual microphone input")
+        mic_row.set_subtitle("Shows up as “PearConnect Microphone”")
         m_start = Gtk.Button(label="Start Mic", valign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
         m_start.connect("clicked", lambda *_: self._quick_mic(start=True))
         m_stop = Gtk.Button(label="Stop", valign=Gtk.Align.CENTER, css_classes=["pill"])
@@ -810,21 +995,17 @@ class PearConnectWindow(Adw.ApplicationWindow):
         mic_grp.add(self.mic_level_bar)
         page.add(mic_grp)
 
-        self.detail_stack.add_titled_with_icon(page, "files", "Files & Camera", "camera-photo-symbolic")
+        self._add_page("camera", page)
 
     # ------------------------------------------------- Messages & Notifications
 
     def _build_messages_page(self) -> None:
-        paned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        paned.set_position(320)
-
-        # Top half: SMS Messages split view
         sms_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8,
                           margin_top=10, margin_bottom=8, margin_start=14, margin_end=14)
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        left.set_size_request(240, -1)
+        left.set_size_request(260, -1)
         lh = Gtk.Box(spacing=6)
-        lh.append(Gtk.Label(label="Messages", xalign=0, hexpand=True, css_classes=["title-4"]))
+        lh.append(Gtk.Label(label="Conversations", xalign=0, hexpand=True, css_classes=["heading"]))
         sync_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Sync SMS threads", css_classes=["flat"])
         sync_btn.connect("clicked", lambda *_: self._do_dev_rpc("sync_sms", {}, "Syncing SMS…"))
         lh.append(sync_btn)
@@ -832,6 +1013,8 @@ class PearConnectWindow(Adw.ApplicationWindow):
         self.conv_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.conv_list.add_css_class("boxed-list")
         self.conv_list.connect("row-selected", self._on_conv_selected)
+        self.conv_list.set_placeholder(self._empty("mail-message-new-symbolic", "No messages",
+                                                   "Texts from your phone appear here"))
         left.append(Gtk.ScrolledWindow(vexpand=True, child=self.conv_list))
         sms_box.append(left)
 
@@ -856,16 +1039,16 @@ class PearConnectWindow(Adw.ApplicationWindow):
         compose.append(send_btn)
         right.append(compose)
         sms_box.append(right)
-        paned.set_start_child(sms_box)
+        self._add_page("messages", sms_box)
 
-        # Bottom half: Notifications
         notif_page = Adw.PreferencesPage()
-        self.notif_grp = Adw.PreferencesGroup(title="Mirrored Notifications")
+        self.notif_grp = Adw.PreferencesGroup(title="From your phone")
+        clear_btn = Gtk.Button(icon_name="view-refresh-symbolic", css_classes=["flat"], tooltip_text="Refresh")
+        clear_btn.connect("clicked", lambda *_: self.reload_notifications())
+        self.notif_grp.set_header_suffix(clear_btn)
         self.notif_rows: list[Gtk.Widget] = []
         notif_page.add(self.notif_grp)
-        paned.set_end_child(notif_page)
-
-        self.detail_stack.add_titled_with_icon(paned, "messages", "Messages", "mail-unread-symbolic")
+        self._add_page("notifications", notif_page)
 
     def reload_notifications(self) -> None:
         if not self.selected_device_id:
@@ -879,7 +1062,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
             self.notif_grp.remove(r)
         self.notif_rows.clear()
         if not res:
-            empty = Adw.ActionRow(title="No active phone notifications")
+            empty = Adw.ActionRow(title="No notifications", subtitle="You're all caught up")
             self.notif_grp.add(empty)
             self.notif_rows.append(empty)
             return
@@ -915,6 +1098,56 @@ class PearConnectWindow(Adw.ApplicationWindow):
             row.add_suffix(dis)
             self.notif_grp.add(row)
             self.notif_rows.append(row)
+
+    # ------------------------------------------------------------------ Calls
+    CALL_ICONS = {"incoming": "call-incoming-symbolic", "outgoing": "call-outgoing-symbolic",
+                  "missed": "call-missed-symbolic", "rejected": "call-stop-symbolic",
+                  "blocked": "action-unavailable-symbolic", "voicemail": "audio-volume-high-symbolic"}
+
+    def _build_calls_page(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        head = Gtk.Box(spacing=8)
+        head.append(Gtk.Label(label="Recent calls", xalign=0, hexpand=True, css_classes=["heading"]))
+        self.calls_search = Gtk.SearchEntry(placeholder_text="Name or number")
+        self.calls_search.connect("search-changed", lambda *_: self.reload_calls())
+        head.append(self.calls_search)
+        sync = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Fetch the phone's full call log")
+        sync.connect("clicked", lambda *_: self._do_dev_rpc("sync_calllog", {"full": True}, "Syncing call history…"))
+        head.append(sync)
+        box.append(head)
+        box.append(Gtk.Label(label="Saved on this PC — clearing the phone's call log doesn't remove it here.",
+                             xalign=0, css_classes=["dim-label", "caption"]))
+        self.calls_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE)
+        self.calls_list.set_placeholder(self._empty("call-start-symbolic", "No calls yet",
+                                                    "Calls from your phone are saved here"))
+        box.append(Gtk.ScrolledWindow(child=self.calls_list, vexpand=True))
+        self._add_page("calls", box)
+
+    def reload_calls(self) -> None:
+        if not self.selected_device_id or not hasattr(self, "calls_list"):
+            return
+        self._async_rpc("call_log", {"device_id": self.selected_device_id, "limit": 2000,
+                                     "query": self.calls_search.get_text().strip()}, self._apply_calls)
+
+    def _apply_calls(self, res: Any, err: str | None) -> None:
+        if err or not isinstance(res, list):
+            return
+        self.calls_list.remove_all()
+        for c in res:
+            kind = c.get("kind", "")
+            when = time.strftime("%d %b %Y, %H:%M", time.localtime(c["date_ms"] / 1000))
+            dur = int(c.get("duration") or 0)
+            sub = f"{kind.replace('_', ' ').capitalize()} · {when}" + (f" · {dur // 60}:{dur % 60:02d}" if dur else "")
+            title = GLib.markup_escape_text(c.get("name") or c.get("number") or "Unknown")
+            row = Adw.ActionRow(title=title, subtitle=sub)
+            if c.get("name") and c.get("number"):
+                row.set_subtitle(f"{c['number']} · {sub}")
+            icon = Gtk.Image(icon_name=self.CALL_ICONS.get(kind, "call-start-symbolic"))
+            if kind in ("missed", "rejected", "blocked"):
+                icon.add_css_class("error")
+            row.add_prefix(icon)
+            self.calls_list.append(row)
 
     def reload_sms(self) -> None:
         if not self.selected_device_id:
@@ -1042,41 +1275,57 @@ class PearConnectWindow(Adw.ApplicationWindow):
 
     # ------------------------------------------------------ Network & Bluetooth
 
+    def _build_clipboard_page(self) -> None:
+        page = Adw.PreferencesPage()
+        g = Adw.PreferencesGroup(title="Clipboard",
+                                 description="Copy on one device, paste on the other. Turn automatic sync on or off in Settings.")
+        row = Adw.ActionRow(title="Send this PC's clipboard to the phone")
+        b = Gtk.Button(label="Send", valign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
+        b.connect("clicked", lambda *_: self._send_clipboard())
+        row.add_suffix(b)
+        g.add(row)
+        page.add(g)
+        self._add_page("clipboard", page)
+
     def _build_netbt_page(self) -> None:
         page = Adw.PreferencesPage()
-        wg = Adw.PreferencesGroup(title="Auto Network Sync &amp; Instant Hotspot")
-        r_sync = Adw.ActionRow(title="Sync Saved Wi-Fi Networks",
-                               subtitle="Securely share Wi-Fi profiles with your paired devices")
+        wg = Adw.PreferencesGroup(title="Wi-Fi &amp; Hotspot")
+        r_sync = Adw.ActionRow(title="Share saved Wi-Fi networks",
+                               subtitle="Your phone learns the networks this PC knows")
         bs = Gtk.Button(label="Sync Now", valign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
         bs.connect("clicked", lambda *_: self._do_dev_rpc("sync_wifi", {}, "Synced Wi-Fi profiles"))
         r_sync.add_suffix(bs)
-        r_hot = Adw.ActionRow(title="Personal Hotspot (Instant Hotspot)",
-                              subtitle="Activate your phone's hotspot and join automatically")
-        bh = Gtk.Button(label="Connect Hotspot", valign=Gtk.Align.CENTER, css_classes=["pill"])
+        r_hot = Adw.ActionRow(title="Phone hotspot",
+                              subtitle="Turn on your phone's hotspot and join it")
+        bh = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER, css_classes=["pill"])
         bh.connect("clicked", lambda *_: self._do_dev_rpc("request_hotspot", {"enable": True}, "Requested Hotspot"))
         r_hot.add_suffix(bh)
         wg.add(r_sync)
         wg.add(r_hot)
         page.add(wg)
-        self._build_device_media_group(page)
-        self._build_phone_controls_group(page)
+        sound_page = Adw.PreferencesPage()
+        self._build_device_media_group(sound_page)
+        self._add_page("sound", sound_page)
+        controls_page = Adw.PreferencesPage()
+        self._build_phone_controls_group(controls_page)
+        self._add_page("controls", controls_page)
 
-        bg = Adw.PreferencesGroup(title="Bluetooth Continuity &amp; Proximity Pairing")
-        r_bt = Adw.ActionRow(title="One-Tap Bluetooth Pair &amp; Audio/PAN",
-                             subtitle="Trust, pair, and connect this device via BlueZ")
-        bbt = Gtk.Button(label="Pair Bluetooth", valign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
+        bg = Adw.PreferencesGroup(title="Bluetooth")
+        r_bt = Adw.ActionRow(title="Pair over Bluetooth",
+                             subtitle="Pair and connect this phone to the PC")
+        bbt = Gtk.Button(label="Pair", valign=Gtk.Align.CENTER, css_classes=["suggested-action", "pill"])
         bbt.connect("clicked", lambda *_: self._do_dev_rpc("bluetooth_pair", {}, "Bluetooth pairing requested"))
         r_bt.add_suffix(bbt)
         bg.add(r_bt)
-        self.bt_scan_grp = Adw.PreferencesGroup(title="Nearby Bluetooth Devices")
-        scan_btn = Gtk.Button(label="Refresh Bluetooth", css_classes=["pill"])
+        self.bt_scan_grp = Adw.PreferencesGroup(title="Nearby devices")
+        scan_btn = Gtk.Button(icon_name="view-refresh-symbolic", css_classes=["flat"], tooltip_text="Scan again")
         scan_btn.connect("clicked", lambda *_: self._refresh_bt())
-        bg.add(scan_btn)
+        self.bt_scan_grp.set_header_suffix(scan_btn)
         page.add(bg)
         page.add(self.bt_scan_grp)
         self.bt_rows: list[Gtk.Widget] = []
 
-        self.detail_stack.add_titled_with_icon(page, "netbt", "Network & BT", "network-wireless-symbolic")
+        self._add_page("network", page)
 
     # ------------------------------------------- per-device Media & Phone Controls
 
@@ -1101,8 +1350,8 @@ class PearConnectWindow(Adw.ApplicationWindow):
 
     def _build_device_media_group(self, page: Adw.PreferencesPage) -> None:
         self._devctl_busy = False
-        g = Adw.PreferencesGroup(title="Media",
-                                 description="How this phone's camera, microphone and sound reach this computer")
+        g = Adw.PreferencesGroup(title="Sound, camera &amp; mic",
+                                 description="What this phone shares with this PC")
         self.media_rows: dict[str, Any] = {}
         cam = Adw.SwitchRow(title="Camera to this computer",
                             subtitle="Use the phone camera as the \u201cPearConnect Camera\u201d webcam")
@@ -1127,7 +1376,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
         page.add(g)
 
     def _build_phone_controls_group(self, page: Adw.PreferencesPage) -> None:
-        g = Adw.PreferencesGroup(title="Phone Controls")
+        g = Adw.PreferencesGroup(title="Quick settings", description="Changes apply on your phone")
         self.phone_toggle_rows: dict[str, Adw.SwitchRow] = {}
         for key, title, icon in self._PHONE_TOGGLES:
             row = Adw.SwitchRow(title=title)
@@ -1237,7 +1486,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
 
     def _build_settings_page(self) -> None:
         page = Adw.PreferencesPage()
-        g1 = Adw.PreferencesGroup(title="Continuity &amp; Pairing")
+        g1 = Adw.PreferencesGroup(title="Pairing &amp; sync")
         self.set_switches: dict[str, Adw.SwitchRow] = {}
         for key, title, sub in (
             ("auto_pair_same_network", "Auto-pair on same Wi-Fi network",
@@ -1251,6 +1500,8 @@ class PearConnectWindow(Adw.ApplicationWindow):
             ("clipboard_sync", "Universal Clipboard sync", None),
             ("notifications_sync", "Mirror phone notifications", None),
             ("sms_sync", "Sync SMS &amp; Messages", None),
+            ("calllog_sync", "Keep call history on this PC",
+             "Calls stay here even after you clear the phone's call log"),
             ("filesync_enabled", "Continuous PearSync folder sync", None),
         ):
             sw = Adw.SwitchRow(title=title, subtitle=sub or "")
@@ -1259,8 +1510,8 @@ class PearConnectWindow(Adw.ApplicationWindow):
             g1.add(sw)
         page.add(g1)
 
-        g2 = Adw.PreferencesGroup(title="Cross-Network Relay &amp; PearSync Folder",
-                                  description="Stay connected across any network (Wi-Fi, 5G, Tailscale/WireGuard, or Relay)")
+        g2 = Adw.PreferencesGroup(title="Advanced",
+                                  description="Relay server for staying connected away from home, and the PearSync folder")
         self.relay_entry = Adw.EntryRow(title="Relay URL (e.g. wss://relay.example.com:8765)", show_apply_button=True)
         self.relay_entry.connect("apply", lambda r: self._save_setting({"relay_url": r.get_text().strip()}))
         self.folder_entry = Adw.EntryRow(title="PearSync Folder", show_apply_button=True)
@@ -1269,7 +1520,7 @@ class PearConnectWindow(Adw.ApplicationWindow):
         g2.add(self.folder_entry)
         page.add(g2)
 
-        self.detail_stack.add_titled_with_icon(page, "settings", "Settings", "preferences-system-symbolic")
+        self._add_page("settings", page)
 
     def _apply_settings(self, res: Any, err: str | None) -> None:
         if err or not isinstance(res, dict):
@@ -1292,14 +1543,19 @@ class PearConnectWindow(Adw.ApplicationWindow):
     # --------------------------------------------------------- Helpers & Banners
 
     def _do_dev_rpc(self, method: str, extra: dict[str, Any], ok_msg: str) -> None:
-        if not self.selected_device_id:
-            self.toast("Select a device first")
+        if method not in ("unpair", "pair") and not self._phone_ready():
             return
-        self._async_rpc(
-            method,
-            {"device_id": self.selected_device_id, **extra},
-            lambda r, e: self.toast(e or ((r or {}).get("msg") if isinstance(r, dict) and r.get("msg") else ok_msg)),
-        )
+
+        def done(r: Any, e: str | None) -> None:
+            if e or (isinstance(r, dict) and r.get("ok") is False):
+                why = e or (r or {}).get("error") or ""
+                if "offline" in why.lower() or why.endswith(" failed") or not why:
+                    why = OFFLINE_MSG if "offline" in why.lower() or not why else f"Couldn't reach the phone ({method.replace('_', ' ')})"
+                self.toast(why)
+                return
+            self.toast((r or {}).get("msg") if isinstance(r, dict) and r.get("msg") else ok_msg)
+
+        self._async_rpc(method, {"device_id": self.selected_device_id, **extra}, done)
 
     def _set_tile_active(self, key: str, active: bool) -> None:
         tile = getattr(self, "action_tiles", {}).get(key)
@@ -1423,19 +1679,17 @@ class PearConnectWindow(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _quick_cam(self, start: bool = False) -> None:
-        if not self.selected_device_id:
-            self.toast("Select a device first")
+        if not self._phone_ready():
             return
-        self.detail_stack.set_visible_child_name("files")
+        self.show_page("camera")
         if start or not (self.status_cache.get("camera") or {}).get("active"):
             self._async_rpc("start_camera", {"device_id": self.selected_device_id},
                             lambda result, err: self._media_result("Camera", result, err))
 
     def _quick_mic(self, start: bool = False) -> None:
-        if not self.selected_device_id:
-            self.toast("Select a device first")
+        if not self._phone_ready():
             return
-        self.detail_stack.set_visible_child_name("files")
+        self.show_page("camera")
         if start or not (self.status_cache.get("mic") or {}).get("active"):
             self._async_rpc("start_mic", {"device_id": self.selected_device_id},
                             lambda result, err: self._media_result("Mic", result, err))
@@ -1615,7 +1869,9 @@ class PearConnectApp(Adw.Application):
         disp = Gdk.Display.get_default()
         if disp:
             css = Gtk.CssProvider()
-            css.load_from_string(CSS)
+            tiles = {c for _sec, items in NAV for *_x, c in items}
+            css.load_from_string(CSS + "".join(
+                f".pear-tile-{c[1:].lower()} {{ background: {c}; }}\n" for c in tiles))
             Gtk.StyleContext.add_provider_for_display(disp, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def do_command_line(self, cmdline) -> int:
@@ -1637,7 +1893,7 @@ class PearConnectApp(Adw.Application):
         if not self.win:
             self.win = PearConnectWindow(self, initial_tab=tab)
         else:
-            self.win.detail_stack.set_visible_child_name("files" if tab == "media" else tab)
+            self.win.show_page(tab)
         self.win.present()
         for a in args:
             if a.startswith("--send-file="):

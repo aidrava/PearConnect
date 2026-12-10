@@ -74,6 +74,8 @@ PKT_PEAR_FILESYNC_GET = "pearconnect.filesync.get"
 PKT_PEAR_FILESYNC_PUT = "pearconnect.filesync.put"
 PKT_PEAR_FILESYNC_DEL = "pearconnect.filesync.delete"
 PKT_PEAR_SMS_SYNC = "pearconnect.sms.sync"
+PKT_PEAR_CALLLOG = "pearconnect.calllog"
+PKT_PEAR_CALLLOG_REQ = "pearconnect.calllog.request"
 PKT_PEAR_NOTIF_DISMISS = "pearconnect.notification.dismiss"
 PKT_PEAR_PHONE_TOGGLE = "pearconnect.phone.toggle"
 PKT_PEAR_PHONE_CAPS = "pearconnect.phone.capabilities"
@@ -124,6 +126,7 @@ INCOMING_CAPABILITIES = [
     PKT_PEAR_FILESYNC_PUT,
     PKT_PEAR_FILESYNC_DEL,
     PKT_PEAR_SMS_SYNC,
+    PKT_PEAR_CALLLOG,
     PKT_PEAR_PHONE_TOGGLE,
     PKT_PEAR_PHONE_CAPS,
     PKT_PEAR_PHONE_AUDIO,
@@ -166,6 +169,7 @@ OUTGOING_CAPABILITIES = [
     PKT_PEAR_FILESYNC_PUT,
     PKT_PEAR_FILESYNC_DEL,
     PKT_PEAR_SMS_SYNC,
+    PKT_PEAR_CALLLOG_REQ,
     PKT_PEAR_NOTIF_DISMISS,
     PKT_PEAR_PHONE_TOGGLE,
     PKT_PEAR_MEDIA_CONFIG,
@@ -185,6 +189,7 @@ def default_settings() -> dict[str, Any]:
         "clipboard_sync": True,
         "notifications_sync": True,
         "sms_sync": True,
+        "calllog_sync": True,
         "filesync_enabled": True,
         "filesync_folder": str(Path.home() / "PearSync"),
         "downloads_folder": str(Path.home() / "Downloads"),

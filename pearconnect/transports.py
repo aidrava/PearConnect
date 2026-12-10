@@ -63,6 +63,7 @@ def adb_executable() -> str | None:
         str(Path(os.environ.get("ANDROID_HOME", "")) / "platform-tools" / "adb"),
         str(Path(os.environ.get("ANDROID_SDK_ROOT", "")) / "platform-tools" / "adb"),
         str(Path.home() / "Android" / "Sdk" / "platform-tools" / "adb"),
+        str(Path.home() / ".local" / "share" / "android-build" / "sdk" / "platform-tools" / "adb"),
         "/opt/OpenMausBot/resources/android-platform-tools/linux/adb",
     ]
     for candidate in candidates:
@@ -153,6 +154,42 @@ def adb_forward_phone(serial: str) -> tuple[int | None, str]:
                 return None, reverse_error or "Could not configure ADB reverse for media"
             return port, ""
     return None, "Could not allocate a local ADB forwarding port"
+
+
+PHONE_PACKAGE = "xyz.pearos.pearconnect"
+
+
+def _adb_shell(serial: str, *args: str, timeout: float = 6) -> subprocess.CompletedProcess | None:
+    adb = adb_executable()
+    if not adb:
+        return None
+    try:
+        return subprocess.run([adb, "-s", serial, "shell", *args], capture_output=True,
+                              text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def adb_app_installed(serial: str, package: str = PHONE_PACKAGE) -> bool | None:
+    """True/False if adb could answer, None when the query failed."""
+    r = _adb_shell(serial, "pm", "path", package)
+    if r is None:
+        return None
+    return "package:" in r.stdout
+
+
+def adb_app_running(serial: str, package: str = PHONE_PACKAGE) -> bool | None:
+    """True/False if adb could answer, None when the query failed."""
+    r = _adb_shell(serial, "pidof", package)
+    if r is None:
+        return None
+    return bool(r.stdout.strip())
+
+
+def adb_launch_app(serial: str, package: str = PHONE_PACKAGE) -> bool:
+    r = _adb_shell(serial, "monkey", "-p", package, "-c",
+                   "android.intent.category.LAUNCHER", "1", timeout=10)
+    return bool(r and r.returncode == 0)
 
 
 def adb_remove_phone_tunnels(serial: str, port: int) -> None:
@@ -555,7 +592,10 @@ class RelayClient:
                     pkt = msg.get("packet")
                     sender = msg.get("from", "")
                     if isinstance(pkt, dict) and sender:
-                        await self.on_packet(pkt, sender)
+                        try:
+                            await self.on_packet(pkt, sender)
+                        except Exception as e:
+                            print(f"PearConnect: relay packet handler failed: {e!r}", flush=True)
 
     async def _run_loop(self) -> None:
         backoff = 1.5
@@ -1025,39 +1065,42 @@ class TransportManager:
 
         sess = LinkSession(did, kind, send_pkt, close_sess, peer_ip=peer_ip)
         await self._register_link(rec, sess)
-
-        # Send PearConnect enrichment + mesh metadata
-        mesh = mesh_network_info()
-        cfg = self.get_settings()
-        await sess.send(build_packet(PKT_PEAR_IDENTITY, {
-            "deviceId": self.device_id,
-            "deviceName": self.device_name,
-            "deviceType": "desktop",
-            "os": "pearOS",
-            "pearIdHash": pear_id_hash(),
-            "certFingerprint": cert_fingerprint_from_pem(self.cert_path),
-            "btMac": local_bluetooth_mac(),
-            "meshIps": mesh["mesh_ips"],
-        }))
-        if rec.paired:
-            await sess.send(build_packet(PKT_PEAR_MESH, {
-                "meshIps": mesh["mesh_ips"],
-                "tailscaleDns": mesh["tailscale_dns"],
-                "wireguardPubkey": mesh["wireguard_pubkey"],
-                "relayUrl": rec.relay_url or cfg.get("relay_url", ""),
-                "relayRoom": rec.relay_room,
-                "relaySecret": rec.relay_secret,
-                "btMac": local_bluetooth_mac(),
-            }))
-
         try:
+            # Send PearConnect enrichment + mesh metadata
+            mesh = mesh_network_info()
+            cfg = self.get_settings()
+            await sess.send(build_packet(PKT_PEAR_IDENTITY, {
+                "deviceId": self.device_id,
+                "deviceName": self.device_name,
+                "deviceType": "desktop",
+                "os": "pearOS",
+                "pearIdHash": pear_id_hash(),
+                "certFingerprint": cert_fingerprint_from_pem(self.cert_path),
+                "btMac": local_bluetooth_mac(),
+                "meshIps": mesh["mesh_ips"],
+            }))
+            if rec.paired:
+                await sess.send(build_packet(PKT_PEAR_MESH, {
+                    "meshIps": mesh["mesh_ips"],
+                    "tailscaleDns": mesh["tailscale_dns"],
+                    "wireguardPubkey": mesh["wireguard_pubkey"],
+                    "relayUrl": rec.relay_url or cfg.get("relay_url", ""),
+                    "relayRoom": rec.relay_room,
+                    "relaySecret": rec.relay_secret,
+                    "btMac": local_bluetooth_mac(),
+                }))
+
             while self._running and sess.alive:
                 line = await proto.readline(timeout=90.0)
                 if line is None:
                     break
                 pkt = decode_packet(line)
                 if pkt:
-                    await self.on_packet(did, pkt, kind)
+                    try:
+                        await self.on_packet(did, pkt, kind)
+                    except Exception as e:  # never let one bad packet drop the link
+                        print(f"PearConnect: packet {pkt.get('type')!r} from {did} failed: {e!r}",
+                              flush=True)
         finally:
             await self._remove_link(did, kind, sess)
             await sess.close()

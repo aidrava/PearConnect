@@ -1,7 +1,6 @@
 package xyz.pearos.pearconnect
 
 import android.Manifest
-import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothManager
@@ -10,8 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -27,19 +24,22 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import com.google.zxing.integration.android.IntentIntegrator
 import java.util.concurrent.Executors
 
-private enum class ChipState { ACTIVE, READY, OFF }
-
-/** PearConnect home screen. Networking lives in CompanionEngine inside CompanionKeepAliveService. */
+/**
+ * PearConnect home screen, laid out per docs/ui-spec.md: device card, Home quick actions,
+ * Communicate / Share / Continuity sections, Settings. Networking lives in CompanionEngine
+ * inside CompanionKeepAliveService.
+ */
 class MainActivity : Activity() {
     private val engine get() = CompanionKeepAliveService.engine(this)
     private val workers = Executors.newSingleThreadExecutor()
@@ -48,31 +48,49 @@ class MainActivity : Activity() {
     private val dark by lazy {
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
-    private val cBg get() = if (dark) 0xff0b0f17.toInt() else 0xfff2f4f8.toInt()
-    private val cCard get() = if (dark) 0xff161b26.toInt() else 0xffffffff.toInt()
-    private val cText get() = if (dark) 0xffeef1f7.toInt() else 0xff0f1729.toInt()
-    private val cSub get() = if (dark) 0xff8a93a6.toInt() else 0xff667085.toInt()
-    private val cLine get() = if (dark) 0xff232a38.toInt() else 0xffe6e9f0.toInt()
-    private val cAccent get() = if (dark) 0xff3d9bff.toInt() else 0xff0a84ff.toInt()
-    private val cGreen = 0xff30d158.toInt()
-    private val cOrange = 0xffff9f0a.toInt()
+    private val cBg get() = if (dark) 0xff000000.toInt() else 0xfff2f2f7.toInt()
+    private val cCard get() = if (dark) 0xff1c1c1e.toInt() else 0xffffffff.toInt()
+    private val cText get() = if (dark) 0xfff5f5f7.toInt() else 0xff1d1d1f.toInt()
+    private val cSub get() = if (dark) 0xff98989d.toInt() else 0xff6e6e73.toInt()
+    private val cLine get() = if (dark) 0xff38383a.toInt() else 0xffe5e5ea.toInt()
+    private val cMuted get() = if (dark) 0xff2c2c2e.toInt() else 0xffe9e9ee.toInt()
+    private val cAccent get() = if (dark) 0xff0a84ff.toInt() else 0xff007aff.toInt()
 
-    private lateinit var heroCard: LinearLayout
-    private lateinit var heroTitle: TextView
-    private lateinit var heroSub: TextView
-    private lateinit var pulse: PulseView
-    private lateinit var wifiChip: Chip
-    private lateinit var btChip: Chip
+    // Spec tile colours
+    private val tGrey = 0xff8e8e93.toInt()
+    private val tGreen = 0xff30d158.toInt()
+    private val tRed = 0xffff453a.toInt()
+    private val tBlue = 0xff0a84ff.toInt()
+    private val tIndigo = 0xff5e5ce6.toInt()
+    private val tTeal = 0xff64d2ff.toInt()
+    private val tOrange = 0xffff9f0a.toInt()
+    private val tPink = 0xffff375f.toInt()
+
+    // Device card
+    private lateinit var deviceTile: FrameLayout
+    private lateinit var deviceTitle: TextView
+    private lateinit var deviceSub: TextView
+    private lateinit var statusPill: TextView
+    private lateinit var batteryText: TextView
+    private lateinit var linkText: TextView
+    private lateinit var lastNote: TextView
     private lateinit var pauseButton: ImageView
+
     private lateinit var tipsBox: LinearLayout
     private lateinit var desktopsBox: LinearLayout
-    private lateinit var continuityBox: LinearLayout
     private lateinit var logView: TextView
+    private lateinit var logEmpty: View
     private lateinit var logBody: View
     private lateinit var logChevron: ImageView
+    private lateinit var runSwitch: Switch
     private val stats = HashMap<String, StatTile>()
-    private val mediaSwitches = HashMap<String, android.widget.Switch>()
-    private var syncingMedia = false
+    private val mediaSwitches = HashMap<String, Switch>()
+    /** Actions that need a connected desktop: dimmed while offline, tap explains why. */
+    private val linkedActions = ArrayList<View>()
+    /** Rows whose trailing "On" / "Turn on" reflects a permission. */
+    private val permRows = ArrayList<PermRow>()
+    private var syncingSwitches = false
+    private var connected = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,25 +104,29 @@ class MainActivity : Activity() {
                 val (top, bottom) = if (Build.VERSION.SDK_INT >= 30)
                     insets.getInsets(android.view.WindowInsets.Type.systemBars()).let { it.top to it.bottom }
                 else @Suppress("DEPRECATION") (insets.systemWindowInsetTop to insets.systemWindowInsetBottom)
-                content.setPadding(dp(20), top + dp(14), dp(20), bottom + dp(24))
+                content.setPadding(dp(16), top + dp(12), dp(16), bottom + dp(24))
                 insets
             }
         })
         engine.ui = this
-        logView.text = synchronized(engine.logText) { engine.logText.toString().trim() }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 103)
+        val log = synchronized(engine.logText) { engine.logText.toString().trim() }
+        logView.text = log
+        log.lineSequence().lastOrNull { it.isNotBlank() }?.let { lastNote.text = it }
+        safe("Notification permission") {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 103)
+        }
         // Auto-connect: the foreground service keeps every transport listening/announcing.
-        CompanionKeepAliveService.start(this)
-        if (intent?.action == Intent.ACTION_SEND) engine.handleShareIntent(intent)
+        safe("Starting PearConnect") { CompanionKeepAliveService.start(this) }
+        if (intent?.action == Intent.ACTION_SEND) safe("Sharing") { engine.handleShareIntent(intent); toast("Sending to your desktop…") }
     }
 
     override fun onResume() {
         super.onResume()
         engine.ui = this
-        if (PhoneActions.isRinging()) PhoneActions.stopRing(this)
-        if (engine.isRunning) CompanionKeepAliveService.start(this)  // re-acquire camera/mic service types while visible
+        safe(null) { if (PhoneActions.isRinging()) PhoneActions.stopRing(this) }
+        safe(null) { if (engine.isRunning) CompanionKeepAliveService.start(this) }  // re-acquire camera/mic service types while visible
         refresh()
         handler.post(ticker)
     }
@@ -125,187 +147,121 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ layout
 
     private fun buildContent(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(18), dp(20), dp(28))
-        }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // Header: icon, title, pause toggle
-        root.addView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(ImageView(context).apply {
-                setImageResource(R.mipmap.ic_launcher)
-                background = rounded(0, 13f)
-                clipToOutline = true
-            }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) })
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(text("PearConnect", 24f, cText, bold = true))
-                addView(text("${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}", 13f, cSub))
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            pauseButton = ImageView(context).apply {
-                setPadding(dp(10), dp(10), dp(10), dp(10))
-                background = ripple(rounded(cCard, 22f, stroke = cLine), 22f)
-                imageTintList = ColorStateList.valueOf(cText)
-                setOnClickListener { togglePaused() }
-            }
-            addView(pauseButton, LinearLayout.LayoutParams(dp(44), dp(44)))
-        }, params(bottom = 18))
+        root.addView(text("PearConnect", 30f, cText, bold = true).apply { setPadding(dp(4), dp(4), 0, 0) },
+            params(bottom = 12))
+        root.addView(buildDeviceCard(), params(bottom = 12))
 
-        // Hero status card
-        heroCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(18))
-        }
-        val heroTop = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val glyph = FrameLayout(this)
-        pulse = PulseView(this)
-        glyph.addView(pulse, FrameLayout.LayoutParams(-1, -1))
-        glyph.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_laptop)
-            imageTintList = ColorStateList.valueOf(0xffffffff.toInt())
-        }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
-        heroTop.addView(glyph, LinearLayout.LayoutParams(dp(72), dp(72)).apply { marginEnd = dp(14) })
-        heroTop.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            heroTitle = text("", 20f, 0xffffffff.toInt(), bold = true)
-            heroSub = text("", 14f, 0xddffffff.toInt()).apply { setPadding(0, dp(3), 0, 0) }
-            addView(heroTitle); addView(heroSub)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        heroCard.addView(heroTop)
-        val chips = LinearLayout(this).apply { setPadding(0, dp(16), 0, 0) }
-        wifiChip = Chip(R.drawable.ic_wifi)
-        btChip = Chip(R.drawable.ic_bluetooth)
-        chips.addView(wifiChip.view, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        chips.addView(btChip.view, LinearLayout.LayoutParams(0, -2, 1f))
-        heroCard.addView(chips)
-        root.addView(heroCard, params(bottom = 14))
-
-        // Quick actions
-        val actions = LinearLayout(this)
-        actions.addView(actionTile(R.drawable.ic_send, "Send file") { pickFile() },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        actions.addView(actionTile(R.drawable.ic_clipboard, "Clipboard") { sendClipboard() },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        actions.addView(actionTile(R.drawable.ic_ping, "Ping") { engine.pingAll() },
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        actions.addView(actionTile(R.drawable.ic_qr, "Scan QR") { scanPairQr() },
-            LinearLayout.LayoutParams(0, -2, 1f))
-        root.addView(actions, params(bottom = 14))
-
-        // Setup tips (filled in refresh)
         tipsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(tipsBox, params(bottom = 0))
+        root.addView(tipsBox)
 
-        // Continuity features
-        root.addView(sectionLabel("Continuity"), params(bottom = 8, top = 6))
-        continuityBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 20f, stroke = cLine)
+        // Home: quick actions
+        root.addView(sectionLabel("Home"), params(top = 8, bottom = 8))
+        val actions = LinearLayout(this)
+        val specs = listOf(
+            Triple(R.drawable.ic_ping, "Ping", true) to { pingDesktop() },
+            Triple(R.drawable.ic_send, "Send file", true) to { pickFile() },
+            Triple(R.drawable.ic_clipboard, "Clipboard", true) to { sendClipboard() },
+            Triple(R.drawable.ic_qr, "Pair", false) to { scanPairQr() },
+        )
+        specs.forEachIndexed { i, (spec, action) ->
+            val (icon, label, needsLink) = spec
+            val tile = actionTile(icon, label, if (needsLink) tBlue else tGrey, needsLink, action)
+            if (needsLink) linkedActions += tile
+            actions.addView(tile, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i < specs.size - 1) marginEnd = dp(8) })
         }
-        root.addView(continuityBox, params(bottom = 18))
+        root.addView(actions, params(bottom = 8))
 
-        // Hotspot: the desktop joins with these when the phone's Wi-Fi hotspot comes on.
-        root.addView(sectionLabel("Hotspot"), params(bottom = 8))
-        val hotspotBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 20f, stroke = cLine)
-            setPadding(dp(16), dp(12), dp(16), dp(14))
-        }
-        hotspotBox.addView(text("Type them exactly as in your phone's hotspot settings so your desktop can join by itself.",
-            13f, cSub).apply { setLineSpacing(0f, 1.1f) }, params(bottom = 6))
-        hotspotBox.addView(prefField("Hotspot name", PhoneActions.PREF_HOTSPOT_SSID, password = false), params(top = 4))
-        hotspotBox.addView(prefField("Hotspot password", PhoneActions.PREF_HOTSPOT_PSK, password = true), params(top = 4))
-        root.addView(hotspotBox, params(bottom = 18))
+        // Communicate
+        root.addView(sectionLabel("Communicate"), params(top = 14, bottom = 8))
+        val comm = card()
+        addRow(comm, permRow(R.drawable.ic_message, tGreen, "Messages", "Read and send texts from your desktop",
+            { engine.sms.canRead() && engine.sms.canSend() }) {
+            requestPermissions(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
+                Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_CONTACTS), REQUEST_SMS)
+        })
+        addRow(comm, permRow(R.drawable.ic_call, tGreen, "Calls", "Incoming calls and call history on your desktop",
+            { engine.callMonitor.canWatch() && engine.callMonitor.canIdentify() }) {
+            requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG,
+                Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.READ_CONTACTS), REQUEST_CALLS)
+        })
+        addRow(comm, permRow(R.drawable.ic_bell_badge, tRed, "Notifications", "See and reply to them on your desktop",
+            { listenerEnabled() }) { openListenerSettings() })
+        root.addView(comm, params(bottom = 8))
 
-        // Media: what this phone shares with the desktop.
-        root.addView(sectionLabel("Media"), params(bottom = 8))
-        val mediaBox = LinearLayout(this).apply {
+        // Share
+        root.addView(sectionLabel("Share"), params(top = 14, bottom = 8))
+        val share = card()
+        addRow(share, navRow(R.drawable.ic_send, tBlue, "PearDrop", "Send a file to your desktop", needsLink = true) { pickFile() }
+            .also { linkedActions += it })
+        addRow(share, navRow(R.drawable.ic_sync, tIndigo, "PearSync", "Pick folders to sync in PearConnect on your desktop",
+            chevron = false, onClick = null))
+        addRow(share, navRow(R.drawable.ic_clipboard, tTeal, "Clipboard", "Send what you copied to your desktop", needsLink = true) { sendClipboard() }
+            .also { linkedActions += it })
+        root.addView(share, params(bottom = 8))
+
+        // Continuity
+        root.addView(sectionLabel("Continuity"), params(top = 14, bottom = 8))
+        val media = card()
+        addRow(media, mediaRow("camera", R.drawable.ic_videocam, tOrange, "Camera", "Use this phone as your desktop's webcam"))
+        addRow(media, mediaRow("mic", R.drawable.ic_mic, tOrange, "Microphone", "Use this phone as your desktop's mic"))
+        addRow(media, mediaRow("phone_audio", R.drawable.ic_speaker, tPink, "Phone sound",
+            if (PhoneAudio.supported()) "Play this phone's sound on your desktop" else "Needs Android 10 or later"))
+        root.addView(media, params(bottom = 10))
+
+        root.addView(caption("Phone Controls"), params(top = 6, bottom = 6))
+        val controls = card()
+        addRow(controls, permRow(R.drawable.ic_accessibility, tGrey, "Remote control",
+            "Lets your desktop switch Hotspot, Wi-Fi, Bluetooth and more",
+            { PearAccessibilityService.instance != null || PearAccessibilityService.isEnabled(this) }) { openAccessibilitySettings() })
+        sensorRows().forEach { addRow(controls, it) }
+        root.addView(controls, params(bottom = 10))
+
+        root.addView(caption("Network & Bluetooth"), params(top = 6, bottom = 6))
+        val net = card()
+        addRow(net, LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 20f, stroke = cLine)
-        }
-        listOf(
-            Triple("camera", "Camera", "Use this phone as your desktop's webcam"),
-            Triple("mic", "Microphone", "Use this phone as your desktop's microphone"),
-            Triple("phone_audio", "Phone sound → computer", "Play what this phone plays through your desktop's speakers"),
-        ).forEachIndexed { i, (key, title, sub) ->
-            if (i > 0) mediaBox.addView(View(this).apply { setBackgroundColor(cLine) },
-                LinearLayout.LayoutParams(-1, 1).apply { marginStart = dp(16) })
-            val sw = android.widget.Switch(this).apply {
-                setOnCheckedChangeListener { _, on ->
-                    if (syncingMedia) return@setOnCheckedChangeListener
-                    MediaPrefs.set(this@MainActivity, key, on)
-                    engine.mediaPrefsChanged()
-                }
-            }
-            mediaSwitches[key] = sw
-            mediaBox.addView(LinearLayout(this).apply {
+            setPadding(dp(14), dp(12), dp(14), dp(10))
+            addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(12), dp(14), dp(12))
+                addView(iconTile(R.drawable.ic_hotspot, tBlue), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
                 addView(LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(text(title, 15f, cText, bold = true))
-                    addView(text(sub, 13f, cSub))
+                    addView(text("Hotspot", 16f, cText))
+                    addView(text("Your desktop joins it by itself. Type them exactly as in hotspot settings.", 13f, cSub))
                 }, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(sw)
             })
-        }
-        root.addView(mediaBox, params(bottom = 18))
+            addView(prefField("Hotspot name", PhoneActions.PREF_HOTSPOT_SSID, password = false), params(top = 8))
+            addView(prefField("Hotspot password", PhoneActions.PREF_HOTSPOT_PSK, password = true), params(top = 6))
+        })
+        addRow(net, navRow(R.drawable.ic_bluetooth, tBlue, "Bluetooth", "Pair once to connect without Wi-Fi") {
+            startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+        })
+        root.addView(net, params(bottom = 8))
 
-        // Sensors: Android's sensor-privacy switches, flipped through Quick Settings tiles.
-        root.addView(sectionLabel("Sensors"), params(bottom = 8))
-        val sensorBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 20f, stroke = cLine)
-        }
-        val sensorPrefs = getSharedPreferences("identity", MODE_PRIVATE)
-        listOf(
-            Triple("sensors_off", "Sensors Off", "Turn off all sensors (proximity, light, motion, camera, mic). Needs the developer tile: Developer options → Quick settings developer tiles → Sensors Off"),
-            Triple("camera_access", "Camera access", "Allow apps to use the camera (Android 12+)"),
-            Triple("mic_access", "Microphone access", "Allow apps to use the microphone (Android 12+)"),
-        ).forEachIndexed { i, (key, title, sub) ->
-            if (i > 0) sensorBox.addView(View(this).apply { setBackgroundColor(cLine) },
-                LinearLayout.LayoutParams(-1, 1).apply { marginStart = dp(16) })
-            val sw = android.widget.Switch(this)
-            sw.isChecked = sensorPrefs.getBoolean("sensor.$key", key != "sensors_off")
-            sw.isEnabled = key == "sensors_off" || Build.VERSION.SDK_INT >= 31
-            var reverting = false
-            sw.setOnCheckedChangeListener { _, on ->
-                if (reverting) return@setOnCheckedChangeListener
-                PhoneControls.handle(this, "this phone", org.json.JSONObject().put("toggle", key).put("enable", on)) { r ->
-                    runOnUiThread {
-                        if (r.optBoolean("ok")) sensorPrefs.edit().putBoolean("sensor.$key", on).apply()
-                        else {
-                            reverting = true; sw.isChecked = !on; reverting = false
-                            android.widget.Toast.makeText(this, r.optString("error", "Couldn't change $title"),
-                                android.widget.Toast.LENGTH_LONG).show()
-                        }
-                    }
-                }
-            }
-            sensorBox.addView(LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(12), dp(14), dp(12))
-                addView(LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(text(title, 15f, cText, bold = true))
-                    addView(text(sub, 13f, cSub))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(sw)
-            })
-        }
-        root.addView(sensorBox, params(bottom = 18))
+        // Settings
+        root.addView(sectionLabel("Settings"), params(top = 14, bottom = 8))
+        root.addView(caption("Paired desktops"), params(bottom = 6))
+        desktopsBox = card()
+        root.addView(desktopsBox, params(bottom = 10))
 
-        // Desktops
-        root.addView(sectionLabel("Desktops"), params(bottom = 8))
-        desktopsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cCard, 20f, stroke = cLine)
+        val settings = card()
+        runSwitch = Switch(this).apply {
+            setOnCheckedChangeListener { _, on -> if (!syncingSwitches) setRunning(on) }
         }
-        root.addView(desktopsBox, params(bottom = 18))
+        addRow(settings, row(R.drawable.ic_settings, tGrey, "PearConnect on", "Stay reachable by your desktop", runSwitch))
+        addRow(settings, navRow(R.drawable.ic_qr, tGrey, "Pair with QR code", "Scan the code shown on your desktop") { scanPairQr() })
+        addRow(settings, permRow(R.drawable.ic_battery_saver, tGrey, "Run in background", "Stop Android from closing PearConnect",
+            { (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName) }) { requestBatteryExemption() })
+        addRow(settings, permRow(R.drawable.ic_lock, tGrey, "Remote lock", "Let your desktop lock this phone",
+            { PhoneActions.canLock(this) }) { requestDeviceAdmin() })
+        addRow(settings, navRow(R.drawable.ic_info, tGrey, "App permissions", "Open Android's settings for PearConnect") {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        })
+        root.addView(settings, params(bottom = 10))
 
-        // This phone
-        root.addView(sectionLabel("This phone"), params(bottom = 8))
+        root.addView(caption("This phone"), params(top = 6, bottom = 6))
         val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val row1 = LinearLayout(this); val row2 = LinearLayout(this)
         listOf(
@@ -319,18 +275,80 @@ class MainActivity : Activity() {
             row.addView(tile.view, LinearLayout.LayoutParams(0, -2, 1f).apply { if (i % 2 == 0) marginEnd = dp(10) })
         }
         grid.addView(row1, params(bottom = 10)); grid.addView(row2)
-        root.addView(grid, params(bottom = 18))
+        root.addView(grid, params(bottom = 12))
 
-        // Activity (collapsible)
-        val activity = LinearLayout(this).apply {
+        root.addView(buildActivityCard(), params(bottom = 16))
+
+        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "" }
+        root.addView(text("PearConnect $version · end-to-end TLS", 12f, cSub).apply { gravity = Gravity.CENTER })
+        return root
+    }
+
+    private fun buildDeviceCard(): View {
+        val cardView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(12), dp(14))
             background = rounded(cCard, 20f, stroke = cLine)
         }
+        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        deviceTile = FrameLayout(this).apply {
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_laptop)
+                imageTintList = ColorStateList.valueOf(0xffffffff.toInt())
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+        }
+        top.addView(deviceTile, LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(14) })
+        top.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            deviceTitle = text("", 19f, cText, bold = true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+            statusPill = text("", 12f, 0xffffffff.toInt(), bold = true).apply { setPadding(dp(10), dp(3), dp(10), dp(4)) }
+            addView(deviceTitle)
+            addView(statusPill, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(5) })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        pauseButton = ImageView(this).apply {
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = ripple(rounded(cMuted, 22f), 22f)
+            imageTintList = ColorStateList.valueOf(cText)
+            setOnClickListener { safe("Pause") { setRunning(!engine.isRunning) } }
+        }
+        top.addView(pauseButton, LinearLayout.LayoutParams(dp(44), dp(44)))
+        cardView.addView(top)
+
+        deviceSub = text("", 14f, cSub).apply { setLineSpacing(0f, 1.1f) }
+        cardView.addView(deviceSub, params(top = 12))
+
+        val meta = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        batteryText = metaChip(meta, R.drawable.ic_battery)
+        linkText = metaChip(meta, R.drawable.ic_wifi)
+        cardView.addView(meta, params(top = 10))
+
+        lastNote = text("", 12f, cSub).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+        cardView.addView(lastNote, params(top = 8))
+        return cardView
+    }
+
+    private fun metaChip(parent: LinearLayout, icon: Int): TextView {
+        val label = text("—", 13f, cSub)
+        parent.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(5), dp(10), dp(5))
+            background = rounded(cMuted, 12f)
+            addView(ImageView(context).apply {
+                setImageResource(icon); imageTintList = ColorStateList.valueOf(cSub)
+            }, LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(5) })
+            addView(label)
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) })
+        return label
+    }
+
+    private fun buildActivityCard(): View {
+        val activity = card()
         val header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(12), dp(14))
-            background = ripple(null, 20f)
-            addView(text("Activity", 15f, cText, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
+            setPadding(dp(14), dp(10), dp(12), dp(10))
+            background = ripple(null, 16f)
+            addView(iconTile(R.drawable.ic_history, tGrey), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
+            addView(text("Activity", 16f, cText), LinearLayout.LayoutParams(0, -2, 1f))
             logChevron = ImageView(context).apply {
                 setImageResource(R.drawable.ic_expand)
                 imageTintList = ColorStateList.valueOf(cSub)
@@ -340,6 +358,7 @@ class MainActivity : Activity() {
                 val open = logBody.visibility != View.VISIBLE
                 logBody.visibility = if (open) View.VISIBLE else View.GONE
                 logChevron.animate().rotation(if (open) 180f else 0f).setDuration(180).start()
+                updateLogEmpty()
             }
         }
         activity.addView(header)
@@ -348,217 +367,117 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.15f)
             setTextIsSelectable(true)
         }
-        logBody = FrameLayout(this).apply {
+        logEmpty = emptyState(R.drawable.ic_history, "No activity yet")
+        logBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             setPadding(dp(16), 0, dp(16), dp(14))
-            addView(logView)
+            addView(logView); addView(logEmpty)
         }
         activity.addView(logBody)
-        root.addView(activity, params(bottom = 16))
-
-        root.addView(text("PearConnect ${packageManager.getPackageInfo(packageName, 0).versionName} · end-to-end TLS",
-            12f, cSub).apply { gravity = Gravity.CENTER })
-        return root
+        return activity
     }
 
     // ------------------------------------------------------------------ state → views
 
     fun refresh() {
-        if (!::heroTitle.isInitialized) return
+        if (!::deviceTitle.isInitialized) return
+        try { render() } catch (e: Exception) { android.util.Log.w("PearConnect", "refresh failed", e) }
+    }
+
+    private fun render() {
         val e = engine
         val running = e.isRunning
         val links = e.links.toMap()
-        val connected = links.isNotEmpty()
-        val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
-        val btOn = try { adapter?.isEnabled == true } catch (_: SecurityException) { false }
+        connected = running && links.isNotEmpty()
+        val paired = e.pairedDesktops()
+        val btOn = try {
+            (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter?.isEnabled == true
+        } catch (_: Exception) { false }
         val wifiOn = onWifi()
-        val viaWifi = links.values.any { "wifi" in it.transports }
-        val viaBt = links.values.any { "bluetooth" in it.transports }
+        val transports = links.values.flatMap { it.transports }.toSet()
 
-        heroCard.background = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            when {
-                !running -> intArrayOf(0xff6b7280.toInt(), 0xff4b5563.toInt())
-                connected -> intArrayOf(0xff38b6ff.toInt(), 0xff0a84ff.toInt(), 0xff5e5ce6.toInt())
-                else -> intArrayOf(0xff4a90e2.toInt(), 0xff3b6fd8.toInt(), 0xff5e5ce6.toInt())
-            }
-        ).apply { cornerRadius = dpf(26f) }
-
-        when {
-            !running -> {
-                heroTitle.text = "Paused"
-                heroSub.text = "Your desktop can't reach this phone. Tap ▶ to resume."
-            }
-            connected -> {
-                heroTitle.text = links.values.joinToString(", ") { it.name }
-                heroSub.text = "Connected · " + when {
-                    viaWifi && viaBt -> "Wi-Fi + Bluetooth"
-                    viaBt -> "Bluetooth"
-                    else -> "Wi-Fi"
-                }
-            }
-            e.pairedDesktops().isNotEmpty() -> {
-                heroTitle.text = "Looking for your desktop"
-                heroSub.text = if (btOn) "Connects automatically when it's nearby — no shared Wi-Fi needed."
-                    else "Turn on Bluetooth to connect without Wi-Fi."
-            }
-            else -> {
-                heroTitle.text = "Set up PearConnect"
-                heroSub.text = "Scan the QR code on your desktop, or pair the two over Bluetooth."
-            }
+        // Device card
+        val (pillText, pillColor) = when {
+            connected -> "Connected · ${transportLabel(transports)}" to tGreen
+            !running -> "Offline: paused" to tGrey
+            paired.isNotEmpty() -> "Connecting…" to tOrange
+            else -> "Offline: not paired" to tGrey
         }
-        pulse.mode = when { !running -> PulseView.Mode.OFF; connected -> PulseView.Mode.SOLID; else -> PulseView.Mode.SEARCHING }
-
-        wifiChip.set(when {
-            !running || !wifiOn -> ChipState.OFF to (if (wifiOn) "Wi-Fi" else "Wi-Fi off")
-            viaWifi -> ChipState.ACTIVE to "Wi-Fi"
-            else -> ChipState.READY to "Wi-Fi"
-        })
-        btChip.set(when {
-            !running || !btOn -> ChipState.OFF to (if (btOn) "Bluetooth" else "Bluetooth off")
-            viaBt -> ChipState.ACTIVE to "Bluetooth"
-            e.bluetoothReady -> ChipState.READY to "Bluetooth"
-            else -> ChipState.OFF to "Bluetooth…"
-        })
+        statusPill.text = pillText
+        statusPill.background = rounded(pillColor, 11f)
+        deviceTile.background = rounded(if (connected) tBlue else tGrey, 13f)
+        deviceTitle.text = when {
+            connected -> links.values.joinToString(", ") { it.name }
+            paired.isNotEmpty() -> paired.values.first()
+            else -> "No desktop yet"
+        }
+        deviceSub.text = when {
+            connected -> "Ready. Files, clipboard, calls and notifications flow both ways."
+            !running -> "PearConnect is paused. Your desktop can't reach this phone. Tap ▶ to resume."
+            paired.isNotEmpty() -> if (btOn || wifiOn) "Looking for your desktop. Make sure PearConnect is open on it and it's nearby."
+                else "Turn on Wi-Fi or Bluetooth so your desktop can find this phone."
+            else -> "Open PearConnect on your pearOS computer and scan its QR code with Pair."
+        }
+        linkText.text = listOf(
+            if (!wifiOn) "Wi-Fi off" else if ("wifi" in transports) "Wi-Fi ✓" else "Wi-Fi",
+            if (!btOn) "Bluetooth off" else if ("bluetooth" in transports) "Bluetooth ✓" else if (e.bluetoothReady) "Bluetooth" else "Bluetooth…",
+        ).joinToString(" · ")
         pauseButton.setImageResource(if (running) R.drawable.ic_pause else R.drawable.ic_play)
         pauseButton.contentDescription = if (running) "Pause PearConnect" else "Resume PearConnect"
 
+        linkedActions.forEach { it.alpha = if (connected) 1f else 0.45f }
+        permRows.forEach { it.update() }
         renderTips(running, connected, btOn)
-        renderContinuity()
         renderDesktops(links)
-        syncingMedia = true
+
+        syncingSwitches = true
+        runSwitch.isChecked = running
         mediaSwitches["camera"]?.isChecked = MediaPrefs.camera(this)
         mediaSwitches["mic"]?.isChecked = MediaPrefs.mic(this)
         mediaSwitches["phone_audio"]?.apply {
             isChecked = MediaPrefs.phoneAudio(this@MainActivity) && PhoneAudio.supported()
             isEnabled = PhoneAudio.supported()
         }
-        syncingMedia = false
+        syncingSwitches = false
     }
 
+    private fun transportLabel(t: Set<String>): String = when {
+        "usb" in t -> "USB"
+        "wifi" in t -> "Wi-Fi"
+        "bluetooth" in t -> "Bluetooth"
+        "relay" in t -> "Relay"
+        else -> t.firstOrNull()?.replaceFirstChar { it.uppercase() } ?: "Wi-Fi"
+    }
+
+    /** Only the things blocking a connection show up here; other permissions live in their rows. */
     private fun renderTips(running: Boolean, connected: Boolean, btOn: Boolean) {
         tipsBox.removeAllViews()
         if (!running) return
         if (!engine.hasBluetoothRuntimePermissions()) {
-            tipsBox.addView(tip(R.drawable.ic_bluetooth, cAccent, "Allow Nearby devices",
+            tipsBox.addView(tip(R.drawable.ic_bluetooth, tBlue, "Allow Nearby devices",
                 "Lets PearConnect reach your desktop over Bluetooth when you're not on the same Wi-Fi.", "Allow") {
                 engine.startCompanion()
-            }, params(bottom = 12))
+            }, params(bottom = 10))
         } else if (!btOn && !connected) {
-            tipsBox.addView(tip(R.drawable.ic_bluetooth, cAccent, "Bluetooth is off",
+            tipsBox.addView(tip(R.drawable.ic_bluetooth, tBlue, "Bluetooth is off",
                 "Turn it on so your desktop can connect when it's nearby.", "Turn on") {
                 startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-            }, params(bottom = 12))
-        } else if (!connected) {
-            tipsBox.addView(tip(R.drawable.ic_bluetooth, cAccent, "Works without Wi-Fi",
-                "Pair this phone with your computer in Bluetooth settings once. After that PearConnect links up whenever they're close.",
-                "Bluetooth settings") { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }, params(bottom = 12))
+            }, params(bottom = 10))
         }
         if (getSharedPreferences("identity", MODE_PRIVATE).getBoolean("lockWanted", false) && !PhoneActions.canLock(this)) {
-            tipsBox.addView(tip(R.drawable.ic_lock, cAccent, "Allow remote lock",
+            tipsBox.addView(tip(R.drawable.ic_lock, tBlue, "Allow remote lock",
                 "Your desktop tried to lock this phone. Allow PearConnect to lock the screen when you ask it to.", "Allow") {
-                startActivity(Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
-                    .putExtra(android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN, PhoneActions.adminComponent(this))
-                    .putExtra(android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION,
-                        "Lets the Lock button in PearConnect on your desktop lock this phone's screen."))
-            }, params(bottom = 12))
+                requestDeviceAdmin()
+            }, params(bottom = 10))
         }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-            tipsBox.addView(tip(R.drawable.ic_battery_saver, cOrange, "Stay connected in the background",
+            tipsBox.addView(tip(R.drawable.ic_battery_saver, tOrange, "Stay connected in the background",
                 "Android may stop PearConnect to save battery. Allow it to keep running.", "Allow") {
-                try {
-                    startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-                } catch (_: Exception) { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
-            }, params(bottom = 12))
+                requestBatteryExemption()
+            }, params(bottom = 10))
         }
-    }
-
-    private fun renderContinuity() {
-        continuityBox.removeAllViews()
-        val listenerComponent = android.content.ComponentName(this, PearNotificationListener::class.java)
-        val listenerOn = if (Build.VERSION.SDK_INT >= 27)
-            getSystemService(android.app.NotificationManager::class.java).isNotificationListenerAccessGranted(listenerComponent)
-        else android.provider.Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
-            ?.contains(listenerComponent.flattenToString()) == true
-        val rows = listOf(
-            Triple(R.drawable.ic_bell_badge, "Notifications", "See and reply to phone notifications on your desktop") to
-                (listenerOn to { openListenerSettings() }),
-            Triple(R.drawable.ic_message, "Messages", "Read and send texts from your desktop") to
-                ((engine.sms.canRead() && engine.sms.canSend()) to {
-                    requestPermissions(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS,
-                        Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_CONTACTS), REQUEST_SMS)
-                }),
-            Triple(R.drawable.ic_call, "Calls", "Get incoming calls on your desktop and decline them there") to
-                ((engine.callMonitor.canWatch() && engine.callMonitor.canIdentify()) to {
-                    requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG,
-                        Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.READ_CONTACTS), REQUEST_CALLS)
-                }),
-            Triple(R.drawable.ic_wifi, "Accessibility", "Let your desktop turn on Hotspot, Wi-Fi, Bluetooth and more, and lock or screenshot the phone") to
-                ((PearAccessibilityService.instance != null || PearAccessibilityService.isEnabled(this)) to { openAccessibilitySettings() }),
-        )
-        rows.forEachIndexed { i, (info, state) ->
-            val (icon, title, sub) = info
-            val (on, enable) = state
-            if (i > 0) continuityBox.addView(View(this).apply { setBackgroundColor(cLine) },
-                LinearLayout.LayoutParams(-1, 1).apply { marginStart = dp(66) })
-            continuityBox.addView(LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                addView(FrameLayout(context).apply {
-                    background = rounded(if (on) cGreen else (if (dark) 0xff262d3b.toInt() else 0xffeef1f6.toInt()), 12f)
-                    addView(ImageView(context).apply {
-                        setImageResource(icon)
-                        imageTintList = ColorStateList.valueOf(if (on) 0xffffffff.toInt() else cSub)
-                    }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-                }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
-                addView(LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(text(title, 15f, cText, bold = true))
-                    addView(text(sub, 13f, cSub))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                if (on) addView(text("On", 14f, cGreen, bold = true).apply { setPadding(dp(10), 0, 0, 0) })
-                else addView(text("Turn on", 14f, 0xffffffff.toInt(), bold = true).apply {
-                    setPadding(dp(14), dp(7), dp(14), dp(7))
-                    background = ripple(rounded(cAccent, 16f), 16f)
-                    setOnClickListener { enable() }
-                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
-            })
-        }
-    }
-
-    private fun openAccessibilitySettings() {
-        try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Exception) { return }
-        android.widget.Toast.makeText(this, "Open PearConnect (may be under Installed apps) and turn it on. If it's greyed out: App info → ⋮ → Allow restricted settings.",
-            android.widget.Toast.LENGTH_LONG).show()
-    }
-
-    /** Text field saved to SharedPreferences as you type. */
-    private fun prefField(label: String, key: String, password: Boolean): View = android.widget.EditText(this).apply {
-        hint = label
-        textSize = 15f
-        setTextColor(cText)
-        setHintTextColor(cSub)
-        isSingleLine = true
-        inputType = android.text.InputType.TYPE_CLASS_TEXT or
-            (if (password) android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD else android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        if (password) typeface = Typeface.MONOSPACE
-        val prefs = getSharedPreferences("identity", MODE_PRIVATE)
-        setText(prefs.getString(key, ""))
-        addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: android.text.Editable?) { prefs.edit().putString(key, s?.toString() ?: "").apply() }
-        })
-    }
-
-    private fun openListenerSettings() {
-        val component = android.content.ComponentName(this, PearNotificationListener::class.java)
-        val detail = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
-            .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component.flattenToString())
-        try { startActivity(detail) } catch (_: Exception) { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-        android.widget.Toast.makeText(this, "Turn on PearConnect. If it's greyed out: App info → ⋮ → Allow restricted settings.",
-            android.widget.Toast.LENGTH_LONG).show()
     }
 
     private fun renderDesktops(links: Map<String, CompanionEngine.Link>) {
@@ -566,64 +485,58 @@ class MainActivity : Activity() {
         val known = LinkedHashMap(engine.pairedDesktops())
         links.forEach { (id, l) -> known[id] = l.name }
         if (known.isEmpty()) {
-            desktopsBox.addView(text("No desktops yet. Open PearConnect on your pearOS computer to pair.", 14f, cSub).apply {
-                setPadding(dp(16), dp(16), dp(16), dp(16))
-            })
+            desktopsBox.addView(emptyState(R.drawable.ic_laptop, "No desktops yet. Tap Pair and scan the QR code on your desktop."))
             return
         }
-        known.entries.forEachIndexed { i, (id, name) ->
-            if (i > 0) desktopsBox.addView(View(this).apply { setBackgroundColor(cLine) },
-                LinearLayout.LayoutParams(-1, 1).apply { marginStart = dp(66) })
+        known.entries.forEach { (id, name) ->
             val link = links[id]
-            val row = LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = ripple(null, 20f)
-                setOnLongClickListener { confirmForget(id, name); true }
-            }
-            row.addView(FrameLayout(this).apply {
-                background = rounded(if (link != null) cAccent else (if (dark) 0xff262d3b.toInt() else 0xffeef1f6.toInt()), 14f)
-                addView(ImageView(context).apply {
-                    setImageResource(R.drawable.ic_laptop)
-                    imageTintList = ColorStateList.valueOf(if (link != null) 0xffffffff.toInt() else cSub)
-                }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-            }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
-            row.addView(LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(text(name, 15f, cText, bold = true))
-                val status = if (link == null) "Not nearby" else "Connected · " + link.transports.sorted()
-                    .joinToString(" + ") { if (it == "bluetooth") "Bluetooth" else "Wi-Fi" }
-                addView(text(status, 13f, if (link != null) cGreen else cSub))
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(View(this).apply {
-                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (link != null) cGreen else cLine) }
-            }, LinearLayout.LayoutParams(dp(10), dp(10)))
-            desktopsBox.addView(row)
+            val status = if (link == null) (if (engine.isRunning) "Not nearby" else "Paused")
+                else "Connected · " + link.transports.sorted().joinToString(" + ") { transportLabel(setOf(it)) }
+            val r = row(R.drawable.ic_laptop, if (link != null) tBlue else tGrey, name, status,
+                ImageView(this).apply {
+                    setImageResource(R.drawable.ic_chevron); imageTintList = ColorStateList.valueOf(cSub)
+                    layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+                })
+            r.background = ripple(null, 16f)
+            r.setOnClickListener { safe("Desktop") { confirmForget(id, name) } }
+            r.setOnLongClickListener { safe("Desktop") { confirmForget(id, name) }; true }
+            addRow(desktopsBox, r)
         }
     }
 
     private fun confirmForget(id: String, name: String) {
         AlertDialog.Builder(this)
             .setTitle("Forget $name?")
-            .setMessage("You'll need to approve this desktop again the next time it connects.")
+            .setMessage("You'll need to pair this desktop again the next time it connects.")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Forget") { _, _ -> engine.forget(id) }
+            .setPositiveButton("Forget") { _, _ -> safe("Forget") { engine.forget(id); toast("Forgot $name") } }
             .show()
     }
 
     fun appendLog(m: String) {
         if (!::logView.isInitialized) return
         logView.text = "${logView.text}\n$m".trim().takeLast(9000)
+        if (m.isNotBlank()) lastNote.text = m
+        updateLogEmpty()
+    }
+
+    private fun updateLogEmpty() {
+        val empty = logView.text.isNullOrBlank()
+        logView.visibility = if (empty) View.GONE else View.VISIBLE
+        logEmpty.visibility = if (empty) View.VISIBLE else View.GONE
     }
 
     private fun refreshPhoneHealth() {
+        if (workers.isShutdown) return
         workers.execute {
             try {
                 val h = DeviceHealth.collect(this)
                 runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
                     val level = h.optInt("batteryLevel", -1)
-                    stats["battery"]?.set(if (level >= 0) "$level%" else "—",
-                        if (h.optBoolean("isCharging")) "Charging" else "Battery", level)
+                    val charging = h.optBoolean("isCharging")
+                    batteryText.text = if (level >= 0) "$level%" + (if (charging) " · Charging" else "") else "Battery —"
+                    stats["battery"]?.set(if (level >= 0) "$level%" else "—", if (charging) "Charging" else "Battery", level)
                     val used = h.optDouble("storageUsedGb"); val total = h.optDouble("storageTotalGb")
                     stats["storage"]?.set("%.0f GB".format(total - used), "free of %.0f GB".format(total),
                         if (total > 0) (used / total * 100).toInt() else -1)
@@ -644,22 +557,44 @@ class MainActivity : Activity() {
         cm.allNetworks.any { n -> cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
     } catch (_: Exception) { false }
 
-    private fun togglePaused() {
-        if (engine.isRunning) {
+    private fun listenerEnabled(): Boolean = try {
+        val c = android.content.ComponentName(this, PearNotificationListener::class.java)
+        if (Build.VERSION.SDK_INT >= 27)
+            getSystemService(android.app.NotificationManager::class.java).isNotificationListenerAccessGranted(c)
+        else Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(c.flattenToString()) == true
+    } catch (_: Exception) { false }
+
+    // ------------------------------------------------------------------ actions
+
+    private fun setRunning(on: Boolean) {
+        if (!on && engine.isRunning) {
             CompanionKeepAliveService.stop(this)
             engine.stopCompanion()
-        } else CompanionKeepAliveService.start(this)
+            toast("PearConnect paused")
+        } else if (on && !engine.isRunning) {
+            CompanionKeepAliveService.start(this)
+            toast("PearConnect is on")
+        }
         handler.postDelayed({ refresh() }, 300)
     }
 
-    // ------------------------------------------------------------------ actions
+    private val offlineReason get() = when {
+        !engine.isRunning -> "PearConnect is paused. Turn it on first."
+        engine.pairedDesktops().isEmpty() -> "No desktop paired yet. Tap Pair to scan your desktop's QR code."
+        else -> "Desktop is offline. Open PearConnect on it, or join the same Wi-Fi / turn on Bluetooth."
+    }
+
+    private fun pingDesktop() {
+        engine.pingAll()
+        toast("Ping sent to your desktop")
+    }
 
     private fun sendClipboard() {
         val clip = getSystemService(android.content.ClipboardManager::class.java).primaryClip
         val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-        if (text.isBlank()) { android.widget.Toast.makeText(this, "Clipboard is empty", android.widget.Toast.LENGTH_SHORT).show(); return }
+        if (text.isBlank()) { toast("Clipboard is empty. Copy something first."); return }
         engine.sendClipboard(text)
-        android.widget.Toast.makeText(this, "Sent to your desktop's clipboard", android.widget.Toast.LENGTH_SHORT).show()
+        toast("Sent to your desktop's clipboard")
     }
 
     private fun pickFile() {
@@ -677,17 +612,58 @@ class MainActivity : Activity() {
             .initiateScan()
     }
 
+    private fun requestBatteryExemption() {
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        } catch (_: Exception) { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+    }
+
+    private fun requestDeviceAdmin() {
+        startActivity(Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+            .putExtra(android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN, PhoneActions.adminComponent(this))
+            .putExtra(android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "Lets the Lock button in PearConnect on your desktop lock this phone's screen."))
+    }
+
+    private fun openAccessibilitySettings() {
+        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        toast("Open PearConnect (may be under Installed apps) and turn it on. If it's greyed out: App info → ⋮ → Allow restricted settings.", long = true)
+    }
+
+    private fun openListenerSettings() {
+        val component = android.content.ComponentName(this, PearNotificationListener::class.java)
+        val detail = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+            .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component.flattenToString())
+        try { startActivity(detail) } catch (_: Exception) { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        toast("Turn on PearConnect. If it's greyed out: App info → ⋮ → Allow restricted settings.", long = true)
+    }
+
     @Deprecated("ZXing capture activity returns through onActivityResult")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == REQUEST_PICK) {
-            if (resultCode == RESULT_OK) data?.data?.let { engine.sendUri(it) }
-            return
-        }
-        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
-        if (result != null) {
-            val qr = result.contents?.let(PairQr::parse)
-            if (qr == null) { if (result.contents != null) engine.note("That QR code is not a valid PearConnect pairing code") }
-            else engine.pairFromQr(qr)
+        try {
+            if (requestCode == REQUEST_PICK) {
+                val uri = data?.data
+                if (resultCode == RESULT_OK && uri != null) {
+                    engine.sendUri(uri)
+                    toast("Sending to your desktop…")
+                }
+                return
+            }
+            val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+            if (result != null) {
+                val contents = result.contents ?: return
+                val qr = PairQr.parse(contents)
+                if (qr == null) {
+                    engine.note("That QR code is not a valid PearConnect pairing code")
+                    toast("That isn't a PearConnect pairing code. Scan the one on your desktop.")
+                } else {
+                    engine.pairFromQr(qr)
+                    toast("Pairing with your desktop…")
+                }
+                return
+            }
+        } catch (e: Exception) {
+            toast("Couldn't finish that: ${e.message ?: e.javaClass.simpleName}", long = true)
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -696,51 +672,185 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == Intent.ACTION_SEND) engine.handleShareIntent(intent)
+        if (intent.action == Intent.ACTION_SEND) safe("Sharing") { engine.handleShareIntent(intent); toast("Sending to your desktop…") }
     }
 
     @Deprecated("Legacy Activity permission callback")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        engine.onPermissionResult(requestCode, grantResults)
-        if (requestCode == REQUEST_SMS || requestCode == REQUEST_CALLS) {
-            engine.permissionsChanged()
-            if (requestCode == REQUEST_SMS && engine.sms.canRead()) Thread { engine.sms.sendConversations() }.start()
-            if (grantResults.any { it != PackageManager.PERMISSION_GRANTED })
-                android.widget.Toast.makeText(this, "If Android blocked it: App info → ⋮ → Allow restricted settings, then try again.",
-                    android.widget.Toast.LENGTH_LONG).show()
+        try {
+            engine.onPermissionResult(requestCode, grantResults)
+            if (requestCode == REQUEST_SMS || requestCode == REQUEST_CALLS) {
+                engine.permissionsChanged()
+                if (requestCode == REQUEST_SMS && engine.sms.canRead())
+                    Thread { try { engine.sms.sendConversations() } catch (_: Exception) {} }.start()
+                if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED })
+                    toast(if (requestCode == REQUEST_SMS) "Messages turned on" else "Calls turned on")
+                else toast("Not allowed. If Android blocked it: App info → ⋮ → Allow restricted settings, then try again.", long = true)
+            }
+        } catch (e: Exception) {
+            toast("Couldn't apply permission: ${e.message ?: e.javaClass.simpleName}")
         }
         refresh()
     }
 
     override fun onDestroy() {
         if (engine.ui === this) engine.ui = null
-        pulse.mode = PulseView.Mode.OFF
+        handler.removeCallbacksAndMessages(null)
         workers.shutdownNow()
         super.onDestroy()
     }
 
+    /** Runs [block]; on failure shows a toast with the reason instead of crashing. */
+    private inline fun safe(what: String?, block: () -> Unit) {
+        try { block() } catch (e: Exception) {
+            android.util.Log.w("PearConnect", "$what failed", e)
+            if (what != null) toast(when (e) {
+                is android.content.ActivityNotFoundException -> "$what: this phone has no app for that"
+                is SecurityException -> "$what: Android didn't allow it"
+                else -> "$what didn't work: ${e.message ?: e.javaClass.simpleName}"
+            }, long = true)
+        }
+    }
+
+    private fun toast(msg: String, long: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        Toast.makeText(this, msg, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
     // ------------------------------------------------------------------ components
 
-    private inner class Chip(icon: Int) {
-        val icon = ImageView(this@MainActivity).apply { setImageResource(icon) }
-        val label = text("", 13f, 0xffffffff.toInt(), bold = true)
-        val view = LinearLayout(this@MainActivity).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            addView(this@Chip.icon, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) })
-            addView(label)
+    private inner class PermRow(val check: () -> Boolean, val slot: FrameLayout, val enable: () -> Unit, val title: String) {
+        fun update() {
+            val on = try { check() } catch (_: Exception) { false }
+            slot.removeAllViews()
+            slot.addView(if (on) text("On", 14f, tGreen, bold = true).apply { setPadding(dp(8), 0, dp(2), 0) }
+            else text("Turn on", 14f, 0xffffffff.toInt(), bold = true).apply {
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+                background = ripple(rounded(cAccent, 16f), 16f)
+                setOnClickListener { safe(title) { enable() } }
+            })
         }
-        fun set(s: Pair<ChipState, String>) {
-            val (state, text) = s
-            val fg = when (state) { ChipState.ACTIVE -> 0xff0a6fd8.toInt(); ChipState.READY -> 0xffffffff.toInt(); ChipState.OFF -> 0x99ffffff.toInt() }
-            view.background = rounded(when (state) {
-                ChipState.ACTIVE -> 0xffffffff.toInt(); ChipState.READY -> 0x33ffffff; ChipState.OFF -> 0x14ffffff
-            }, 18f)
-            label.setTextColor(fg)
-            label.text = if (state == ChipState.ACTIVE) "$text ✓" else text
-            icon.imageTintList = ColorStateList.valueOf(fg)
+    }
+
+    private fun permRow(icon: Int, color: Int, title: String, sub: String, check: () -> Boolean, enable: () -> Unit): View {
+        val slot = FrameLayout(this)
+        permRows += PermRow(check, slot, enable, title).also { it.update() }
+        return row(icon, color, title, sub, slot)
+    }
+
+    private fun mediaRow(key: String, icon: Int, color: Int, title: String, sub: String): View {
+        val sw = Switch(this).apply {
+            setOnCheckedChangeListener { _, on ->
+                if (syncingSwitches) return@setOnCheckedChangeListener
+                safe(title) {
+                    MediaPrefs.set(this@MainActivity, key, on)
+                    engine.mediaPrefsChanged()
+                    toast("$title ${if (on) "shared with" else "no longer shared with"} your desktop")
+                }
+            }
         }
+        mediaSwitches[key] = sw
+        return row(icon, color, title, sub, sw)
+    }
+
+    /** Android's sensor-privacy switches, flipped through Quick Settings tiles. */
+    private fun sensorRows(): List<View> {
+        val sensorPrefs = getSharedPreferences("identity", MODE_PRIVATE)
+        return listOf(
+            Triple("sensors_off", "Sensors Off", "Needs Developer options → Quick settings developer tiles → Sensors Off"),
+            Triple("camera_access", "Camera access", if (Build.VERSION.SDK_INT >= 31) "Allow apps to use the camera" else "Needs Android 12 or later"),
+            Triple("mic_access", "Microphone access", if (Build.VERSION.SDK_INT >= 31) "Allow apps to use the microphone" else "Needs Android 12 or later"),
+        ).map { (key, title, sub) ->
+            val sw = Switch(this)
+            sw.isChecked = sensorPrefs.getBoolean("sensor.$key", key != "sensors_off")
+            sw.isEnabled = key == "sensors_off" || Build.VERSION.SDK_INT >= 31
+            var reverting = false
+            sw.setOnCheckedChangeListener { _, on ->
+                if (reverting) return@setOnCheckedChangeListener
+                val revert = { reason: String ->
+                    reverting = true; sw.isChecked = !on; reverting = false
+                    toast(reason, long = true)
+                }
+                try {
+                    PhoneControls.handle(this, "this phone", org.json.JSONObject().put("toggle", key).put("enable", on)) { r ->
+                        runOnUiThread {
+                            if (r.optBoolean("ok")) {
+                                sensorPrefs.edit().putBoolean("sensor.$key", on).apply()
+                                toast("$title ${if (on) "on" else "off"}")
+                            } else revert(r.optString("error").ifBlank { "Couldn't change $title. Turn on Remote control above." })
+                        }
+                    }
+                } catch (e: Exception) { revert("Couldn't change $title: ${e.message ?: e.javaClass.simpleName}") }
+            }
+            val icon = when (key) { "camera_access" -> R.drawable.ic_videocam; "mic_access" -> R.drawable.ic_mic; else -> R.drawable.ic_sensors_off }
+            row(icon, tGrey, title, sub, sw)
+        }
+    }
+
+    /** Row with a chevron; when [needsLink] it explains why instead of acting while offline. */
+    private fun navRow(icon: Int, color: Int, title: String, sub: String, needsLink: Boolean = false,
+                       chevron: Boolean = true, onClick: (() -> Unit)?): View {
+        val trailing = if (chevron && onClick != null) ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron); imageTintList = ColorStateList.valueOf(cSub)
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+        } else null
+        return row(icon, color, title, sub, trailing).apply {
+            if (onClick != null) {
+                background = ripple(null, 16f)
+                setOnClickListener {
+                    if (needsLink && !connected) toast(offlineReason, long = true)
+                    else safe(title) { onClick() }
+                }
+            }
+        }
+    }
+
+    private fun row(icon: Int, color: Int, title: String, sub: String, trailing: View?): LinearLayout =
+        LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(60)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            addView(iconTile(icon, color), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(text(title, 16f, cText).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                if (sub.isNotEmpty()) addView(text(sub, 13f, cSub))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (trailing != null) addView(trailing, (trailing.layoutParams as? LinearLayout.LayoutParams
+                ?: LinearLayout.LayoutParams(-2, -2)).apply { marginStart = dp(8) })
+        }
+
+    /** Coloured 36 dp rounded-square tile with a white glyph (spec: radius 9). */
+    private fun iconTile(icon: Int, color: Int) = FrameLayout(this).apply {
+        background = rounded(color, 9f)
+        addView(ImageView(context).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(0xffffffff.toInt())
+        }, FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER))
+    }
+
+    private fun card() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(cCard, 16f, stroke = cLine)
+        clipToOutline = true
+    }
+
+    /** Adds [v] to a grouped card, with an inset hairline between rows. */
+    private fun addRow(card: LinearLayout, v: View) {
+        if (card.childCount > 0) card.addView(View(this).apply { setBackgroundColor(cLine) },
+            LinearLayout.LayoutParams(-1, 1).apply { marginStart = dp(62) })
+        card.addView(v)
+    }
+
+    private fun emptyState(icon: Int, line: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(dp(20), dp(20), dp(20), dp(20))
+        addView(ImageView(context).apply {
+            setImageResource(icon); imageTintList = ColorStateList.valueOf(cSub); alpha = 0.7f
+        }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { bottomMargin = dp(8) })
+        addView(text(line, 14f, cSub).apply { gravity = Gravity.CENTER })
     }
 
     private inner class StatTile(icon: Int, title: String) {
@@ -754,7 +864,7 @@ class MainActivity : Activity() {
         val view = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(12))
-            background = rounded(cCard, 20f, stroke = cLine)
+            background = rounded(cCard, 16f, stroke = cLine)
             addView(ImageView(context).apply {
                 setImageResource(icon)
                 imageTintList = ColorStateList.valueOf(cAccent)
@@ -770,45 +880,67 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun actionTile(icon: Int, label: String, onClick: () -> Unit): View = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        gravity = Gravity.CENTER
-        setPadding(dp(4), dp(14), dp(4), dp(12))
-        background = ripple(rounded(cCard, 20f, stroke = cLine), 20f)
-        isClickable = true
-        setOnClickListener { onClick() }
-        addView(FrameLayout(context).apply {
-            background = rounded(if (dark) 0xff1d2a40.toInt() else 0xffe8f2ff.toInt(), 14f)
-            addView(ImageView(context).apply {
-                setImageResource(icon)
-                imageTintList = ColorStateList.valueOf(cAccent)
-            }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        }, LinearLayout.LayoutParams(dp(42), dp(42)).apply { bottomMargin = dp(8) })
-        addView(text(label, 13f, cText, bold = true).apply { gravity = Gravity.CENTER })
-    }
+    private fun actionTile(icon: Int, label: String, color: Int, needsLink: Boolean, onClick: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(14), dp(4), dp(12))
+            background = ripple(rounded(cCard, 16f, stroke = cLine), 16f)
+            isClickable = true
+            contentDescription = label
+            setOnClickListener {
+                if (needsLink && !connected) toast(offlineReason, long = true)
+                else safe(label) { onClick() }
+            }
+            addView(FrameLayout(context).apply {
+                background = rounded(color, 12f)
+                addView(ImageView(context).apply {
+                    setImageResource(icon)
+                    imageTintList = ColorStateList.valueOf(0xffffffff.toInt())
+                }, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { bottomMargin = dp(8) })
+            addView(text(label, 13f, cText).apply { gravity = Gravity.CENTER; maxLines = 1 })
+        }
 
     private fun tip(icon: Int, tint: Int, title: String, body: String, action: String, onClick: () -> Unit): View =
         LinearLayout(this).apply {
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = rounded(cCard, 20f, stroke = cLine)
-            addView(FrameLayout(context).apply {
-                background = rounded((tint and 0x00ffffff) or 0x22000000, 12f)
-                addView(ImageView(context).apply {
-                    setImageResource(icon); imageTintList = ColorStateList.valueOf(tint)
-                }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-            }, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
+            setPadding(dp(14), dp(14), dp(14), dp(12))
+            background = rounded(cCard, 16f, stroke = cLine)
+            addView(iconTile(icon, tint), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(text(title, 15f, cText, bold = true))
-                addView(text(body, 13f, cSub).apply { setPadding(0, dp(2), 0, dp(8)); setLineSpacing(0f, 1.1f) })
-                addView(text(action, 14f, tint, bold = true).apply {
+                addView(text(body, 13f, cSub).apply { setPadding(0, dp(2), 0, dp(6)); setLineSpacing(0f, 1.1f) })
+                addView(text(action, 14f, cAccent, bold = true).apply {
                     setPadding(0, dp(4), 0, dp(2))
-                    setOnClickListener { onClick() }
+                    setOnClickListener { safe(title) { onClick() } }
                 })
             }, LinearLayout.LayoutParams(0, -2, 1f))
         }
 
-    private fun sectionLabel(t: String) = text(t, 17f, cText, bold = true).apply { setPadding(dp(4), 0, 0, 0) }
+    /** Text field saved to SharedPreferences as you type. */
+    private fun prefField(label: String, key: String, password: Boolean): View = android.widget.EditText(this).apply {
+        hint = label
+        textSize = 15f
+        setTextColor(cText)
+        setHintTextColor(cSub)
+        isSingleLine = true
+        background = rounded(cMuted, 10f)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        inputType = android.text.InputType.TYPE_CLASS_TEXT or
+            (if (password) android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD else android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+        if (password) typeface = Typeface.MONOSPACE
+        val prefs = getSharedPreferences("identity", MODE_PRIVATE)
+        setText(prefs.getString(key, ""))
+        addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) { prefs.edit().putString(key, s?.toString() ?: "").apply() }
+        })
+    }
+
+    private fun sectionLabel(t: String) = text(t, 22f, cText, bold = true).apply { setPadding(dp(4), 0, 0, 0) }
+    private fun caption(t: String) = text(t.uppercase(), 12f, cSub).apply { setPadding(dp(16), 0, 0, 0); letterSpacing = 0.04f }
 
     private fun text(t: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = t
@@ -824,7 +956,7 @@ class MainActivity : Activity() {
     }
 
     private fun ripple(content: android.graphics.drawable.Drawable?, radiusDp: Float) = RippleDrawable(
-        ColorStateList.valueOf(if (dark) 0x33ffffff else 0x1f0a84ff),
+        ColorStateList.valueOf(if (dark) 0x33ffffff else 0x1f000000),
         content, rounded(0xffffffff.toInt(), radiusDp)
     )
 
@@ -834,46 +966,6 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun dpf(v: Float) = v * resources.displayMetrics.density
-
-    /** Radar-style rings behind the laptop glyph: animated while searching, solid when linked. */
-    class PulseView(ctx: Context) : View(ctx) {
-        enum class Mode { SEARCHING, SOLID, OFF }
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private var phase = 0f
-        private val anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 2200; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
-            addUpdateListener { phase = it.animatedValue as Float; invalidate() }
-        }
-        var mode = Mode.SEARCHING
-            set(v) {
-                field = v
-                if (v == Mode.SEARCHING) { if (!anim.isStarted) anim.start() } else anim.cancel()
-                invalidate()
-            }
-
-        override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
-
-        override fun onDraw(canvas: Canvas) {
-            val cx = width / 2f; val cy = height / 2f; val r = minOf(cx, cy)
-            paint.style = Paint.Style.FILL
-            if (mode == Mode.SEARCHING) {
-                for (i in 0 until 2) {
-                    val p = (phase + i * 0.5f) % 1f
-                    paint.color = 0xffffffff.toInt(); paint.alpha = ((1 - p) * 70).toInt()
-                    canvas.drawCircle(cx, cy, r * (0.55f + 0.45f * p), paint)
-                }
-            } else if (mode == Mode.SOLID) {
-                paint.color = 0xffffffff.toInt(); paint.alpha = 40
-                canvas.drawCircle(cx, cy, r, paint)
-            }
-            paint.color = 0xffffffff.toInt(); paint.alpha = if (mode == Mode.OFF) 40 else 60
-            canvas.drawCircle(cx, cy, r * 0.58f, paint)
-            if (mode == Mode.SOLID) {
-                paint.color = 0xff30d158.toInt(); paint.alpha = 255
-                canvas.drawCircle(cx + r * 0.42f, cy + r * 0.42f, r * 0.16f, paint)
-            }
-        }
-    }
 
     companion object {
         private const val REQUEST_PICK = 210

@@ -83,6 +83,7 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
     }
 
     val sms by lazy { SmsBridge(this) { type, body -> broadcast(type, body) } }
+    val callLog by lazy { CallLogBridge(this) { type, body -> broadcast(type, body) } }
     val callMonitor by lazy { CallMonitor(this) { type, body -> broadcast(type, body) } }
     private fun linkDown(id: String, t: String) {
         links.computeIfPresent(id) { _, old -> (old.transports - t).let { if (it.isEmpty()) null else old.copy(transports = it) } }
@@ -134,7 +135,7 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
         "kdeconnect.notification", "kdeconnect.notification.reply", "kdeconnect.notification.action",
         "kdeconnect.notification.request", "pearconnect.notification.open", "kdeconnect.sms.messages", "kdeconnect.sms.request",
         "kdeconnect.sms.request_conversations", "kdeconnect.sms.request_conversation",
-        "kdeconnect.telephony", "kdeconnect.telephony.request_mute",
+        "kdeconnect.telephony", "kdeconnect.telephony.request_mute", "pearconnect.calllog", "pearconnect.calllog.request",
         "pearconnect.identity", "pearconnect.health", "pearconnect.health.request",
         "pearconnect.airdrop.offer", "pearconnect.airdrop.response",
         "pearconnect.filesync.manifest", "pearconnect.filesync.get", "pearconnect.filesync.put",
@@ -161,6 +162,7 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
         registerReceiver(btStateReceiver, android.content.IntentFilter(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED))
         sms.start()
         callMonitor.start()
+        callLog.start()
         PhoneActions.watchTether(this)
         PhoneAudio.onStopped = { mediaStreamer.stopPhoneAudio(); note("Phone sound sharing ended") }
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
@@ -177,11 +179,12 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
         netCallback?.let { (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).unregisterNetworkCallback(it) }
         sms.stop()
         callMonitor.stop()
+        callLog.stop()
         stopCompanion()
     }
 
     /** Re-hook SMS / call monitoring after the user grants permissions in the app. */
-    fun permissionsChanged() { sms.start(); callMonitor.start() }
+    fun permissionsChanged() { sms.start(); callMonitor.start(); callLog.start() }
 
 
     private fun prefs() = getSharedPreferences("identity", MODE_PRIVATE)
@@ -422,7 +425,9 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
                     }
                     peers[peerId] = peerName
                     prefs().edit().putString("name:$peerId", peerName).apply()
-                    linkUp(peerId, peerName, "wifi")
+                    // adb forwards a USB link to the phone's loopback; everything else is the network.
+                    val tcpKind = if (socket.inetAddress.isLoopbackAddress) "usb" else "wifi"
+                    linkUp(peerId, peerName, tcpKind)
                     setStatus("Connected to $peerName")
                     note("TLS connected · SHA-256 ${fingerprint.take(16)}…")
                     val input = BufferedInputStream(secure.inputStream)
@@ -448,7 +453,7 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
                     peers.remove(peerId)
                     peerOutputs.remove(peerId)
                     peerAddresses.remove(peerId)
-                    linkDown(peerId, "wifi")
+                    linkDown(peerId, if (socket.inetAddress.isLoopbackAddress) "usb" else "wifi")
                 }
             }
         }
@@ -568,6 +573,7 @@ class CompanionEngine(base: Context) : android.content.ContextWrapper(base) {
                 sms.send(number, payload.optString("messageBody"))
             }
             "kdeconnect.telephony.request_mute" -> callMonitor.silence()
+            "pearconnect.calllog.request" -> workers.execute { callLog.send(payload.optLong("since", 0L)) }
             "pearconnect.telephony.decline" -> callMonitor.decline()
             "pearconnect.wifi.hotspot" -> if (!payload.has("state"))
                 PhoneActions.hotspotRequest(this, peerName, payload.optString("action", "enable"))

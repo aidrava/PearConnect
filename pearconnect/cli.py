@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import socket
 import sys
 from typing import Any
@@ -51,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mic", choices=["start", "stop"], help="Start/stop Continuity Microphone")
     p.add_argument("--sync-wifi", action="store_true", help="Sync saved Wi-Fi networks to --device")
     p.add_argument("--bt-pair", action="store_true", help="Bluetooth pair & connect --device")
+    p.add_argument("--calls", nargs="?", const=50, type=int, metavar="N", help="Show the last N saved calls")
     p.add_argument("--sms", nargs=2, metavar=("NUMBER", "MESSAGE"), help="Send SMS via --device")
     p.add_argument("--connect-ip", metavar="IP", help="Connect directly to a LAN/Tailscale/WireGuard IP")
     p.add_argument("--pair-usb", metavar="SERIAL", nargs="?", const="", help="Pair over USB debugging (optionally select adb serial)")
@@ -117,6 +119,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(rpc_call("sync_wifi", {"device_id": did})))
         elif args.bt_pair:
             print(json.dumps(rpc_call("bluetooth_pair", {"device_id": did})))
+        elif args.calls:
+            for c in reversed(rpc_call("call_log", {"device_id": did, "limit": args.calls})):
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(c["date_ms"] / 1000))
+                print(f"{when}  {c['kind']:<10} {c['duration']:>5}s  {c['name'] or ''} {c['number']}")
         elif args.sms:
             print(json.dumps(rpc_call("send_sms", {
                 "device_id": did, "address": args.sms[0], "body": args.sms[1],

@@ -83,6 +83,8 @@ from .protocol import (
     PKT_PEAR_MIC_CTRL,
     PKT_PEAR_NOTIF_DISMISS,
     PKT_PEAR_SMS_SYNC,
+    PKT_PEAR_CALLLOG,
+    PKT_PEAR_CALLLOG_REQ,
     PKT_PEAR_WIFI_HOTSPOT,
     PKT_PEAR_WIFI_SYNC,
     PKT_PING,
@@ -104,13 +106,18 @@ from .protocol import (
 from .telemetry import (
     NotificationStore,
     SmsStore,
+    CallLogStore,
     collect_local_health,
     normalize_health_payload,
     set_system_clipboard,
 )
 from .transports import (
     TransportManager,
+    adb_app_installed,
+    adb_app_running,
     adb_devices,
+    adb_executable,
+    adb_launch_app,
     adb_forward_phone,
     adb_remove_phone_tunnels,
     adb_set_sensor_privacy,
@@ -156,6 +163,7 @@ class PearConnectDaemon:
         self._thread_requested: dict[str, float] = {}
         self._hotspot_tasks: dict[str, asyncio.Task] = {}
         self.sms = SmsStore()
+        self.calllog = CallLogStore()
         self.pending_pair_in: set[str] = set()
         self.pending_pair_out: set[str] = set()
         self._subscribers: set[asyncio.StreamWriter] = set()
@@ -163,6 +171,9 @@ class PearConnectDaemon:
         self._bg_tasks: list[asyncio.Task] = []
         self._usb_forwards: dict[str, int] = {}
         self._usb_tasks: dict[str, asyncio.Task] = {}
+        # Auto-USB: serial -> {model, installed, checked_at, running, launched_at}
+        self._usb_attached: dict[str, dict[str, Any]] = {}
+        self._usb_serial_dev: dict[str, str] = {}  # serial -> device_id learned on USB connect
         self._dbus_conn = None
         self._dbus_owner_id: int = 0
         self._dbus_loop = None
@@ -220,6 +231,7 @@ class PearConnectDaemon:
         self.notifier.start(self._loop)
         self._bg_tasks.append(asyncio.create_task(self._periodic_sync_loop()))
         self._bg_tasks.append(asyncio.create_task(self._apply_device_listing()))
+        self._bg_tasks.append(asyncio.create_task(self._usb_watch_loop()))
 
     async def stop(self) -> None:
         for t in self._bg_tasks:
@@ -376,6 +388,11 @@ class PearConnectDaemon:
         except RuntimeError:
             pass
 
+    async def _request_calllog(self, device_id: str, full: bool = False) -> bool:
+        """Ask the phone for calls newer than the newest one stored (all of them when full)."""
+        since = 0 if full else max(0, self.calllog.latest(device_id) - 60_000)
+        return await self.transports.send_packet(device_id, build_packet(PKT_PEAR_CALLLOG_REQ, {"since": since}))
+
     async def _broadcast_event(self, event: str, data: dict[str, Any]) -> None:
         payload = (json.dumps({"event": event, "data": data}, separators=(",", ":")) + "\n").encode("utf-8")
         dead: list[asyncio.StreamWriter] = []
@@ -482,7 +499,149 @@ class PearConnectDaemon:
             if self._usb_tasks.get(serial) is asyncio.current_task():
                 self._usb_tasks.pop(serial, None)
 
+    # ------------------------------------------------------------- auto USB
+
+    async def _usb_watch_loop(self) -> None:
+        """Bring up the USB tunnel on its own for attached phones with PearConnect installed."""
+        await asyncio.sleep(2.0)
+        while True:
+            try:
+                if await asyncio.to_thread(adb_executable):
+                    await self._usb_watch_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                print(f"PearConnect: USB watch failed: {e!r}", flush=True)
+            await asyncio.sleep(5.0)
+
+    async def _usb_watch_once(self) -> None:
+        devices = await asyncio.to_thread(adb_devices)
+        ready = {d["serial"]: d for d in devices if d["state"] == "device"}
+        for serial in list(self._usb_attached):
+            if serial not in ready:
+                self._usb_attached.pop(serial, None)
+                task = self._usb_tasks.get(serial)
+                if task and not task.done():
+                    task.cancel()
+                print(f"PearConnect: USB device {serial} detached", flush=True)
+        now = time.time()
+        for serial, dev in ready.items():
+            st = self._usb_attached.setdefault(serial, {
+                "model": dev.get("model", ""), "installed": None, "checked_at": 0.0,
+                "running": None, "launched_at": 0.0})
+            if st["installed"] is not True and now - st["checked_at"] >= 30.0:
+                st["installed"] = await asyncio.to_thread(adb_app_installed, serial)
+                st["checked_at"] = now
+            if st["installed"] is not True:
+                continue
+            running = await asyncio.to_thread(adb_app_running, serial)
+            st["running"] = running
+            if running is False and now - st["launched_at"] >= 60.0:
+                st["launched_at"] = now
+                ok = await asyncio.to_thread(adb_launch_app, serial)
+                print(f"PearConnect: launched PearConnect on USB phone {serial}: {ok}", flush=True)
+            task = self._usb_tasks.get(serial)
+            if not task or task.done():
+                res = await self.dispatch_rpc("pair_usb", {"serial": serial})
+                if not (isinstance(res, dict) and res.get("ok")):
+                    print(f"PearConnect: auto USB tunnel for {serial} failed: "
+                          f"{(res or {}).get('error') if isinstance(res, dict) else res}", flush=True)
+                else:
+                    print(f"PearConnect: auto USB tunnel for {serial} on port {res.get('local_port')}",
+                          flush=True)
+
+    @staticmethod
+    def _norm_model(m: str) -> str:
+        return "".join(ch for ch in (m or "").lower() if ch.isalnum())
+
+    def _usb_serials_for(self, rec: DeviceRecord) -> list[str]:
+        """Attached adb serials that are (or may be) this phone."""
+        attached = list(self._usb_attached)
+        mapped = [s for s in attached if self._usb_serial_dev.get(s) == rec.device_id]
+        if mapped:
+            return mapped
+        unmapped = [s for s in attached if s not in self._usb_serial_dev]
+        model = self._norm_model(rec.model)
+        if model:
+            hits = [s for s in unmapped if self._norm_model(self._usb_attached[s].get("model", "")) == model]
+            if hits:
+                return hits
+        paired = self.registry.paired_devices()
+        if len(unmapped) == 1 and len(paired) == 1 and paired[0].device_id == rec.device_id:
+            return unmapped
+        return []
+
+    def _device_status(self, rec: DeviceRecord, online: bool) -> tuple[str, str]:
+        if online:
+            return "online", ""
+        if not rec.paired:
+            return "offline", "not paired"
+        for serial in self._usb_serials_for(rec):
+            st = self._usb_attached.get(serial) or {}
+            if st.get("installed") is False:
+                continue
+            if st.get("running") is False:
+                return "offline", "PearConnect not open on phone"
+            task = self._usb_tasks.get(serial)
+            if task and not task.done():
+                return "connecting", ""
+        connecting = getattr(self.transports, "_connecting", set())
+        targets = {f"{rec.lan_ip}:{rec.lan_port or DEFAULT_PORT}"} if rec.lan_ip else set()
+        targets |= {f"{ip}:{rec.lan_port or DEFAULT_PORT}" for ip in rec.mesh_ips}
+        if rec.bt_mac:
+            targets.add(f"bluetooth:{rec.bt_mac}")
+        if targets & set(connecting):
+            return "connecting", ""
+        return "offline", "phone not reachable"
+
+    # --------------------------------------------------------- crash-safe hooks
+
     async def _on_presence(self, rec: DeviceRecord, transport_name: str, online: bool) -> None:
+        if transport_name == "usb" and online:
+            live = [s for s, t in self._usb_tasks.items() if not t.done()]
+            unmapped = [s for s in live if s not in self._usb_serial_dev]
+            if len(unmapped) == 1:
+                self._usb_serial_dev[unmapped[0]] = rec.device_id
+            for s in self._usb_serials_for(rec):
+                self._usb_serial_dev.setdefault(s, rec.device_id)
+                if s in self._usb_attached:
+                    self._usb_attached[s]["running"] = True
+        try:
+            await self._on_presence_impl(rec, transport_name, online)
+        except Exception as e:
+            print(f"PearConnect: presence handler for {rec.device_id} failed: {e!r}", flush=True)
+
+    async def _on_packet(self, device_id: str, pkt: dict[str, Any], transport_name: str) -> None:
+        try:
+            await self._on_packet_impl(device_id, pkt, transport_name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"PearConnect: packet {pkt.get('type')!r} from {device_id} failed: {e!r}", flush=True)
+
+    def _is_online(self, device_id: str) -> bool:
+        return bool(self.transports.active_transports(device_id))
+
+    async def dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:
+        params = params if isinstance(params, dict) else {}
+        did = str(params.get("device_id") or "")
+        offline = bool(did and self.registry.get(did) and not self._is_online(did))
+        try:
+            res = await self._dispatch_rpc_impl(method, params)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"PearConnect: RPC {method} failed: {e!r}", flush=True)
+            if offline:
+                return {"ok": False, "error": "Phone is offline"}
+            return {"ok": False, "error": f"{method} failed: {e}"}
+        if offline and isinstance(res, dict) and res.get("ok") is False:
+            if res.get("error") and res.get("error") != "Phone is offline":
+                res.setdefault("detail", res["error"])
+            res["error"] = "Phone is offline"
+        return res
+
+    async def _on_presence_impl(self, rec: DeviceRecord, transport_name: str, online: bool) -> None:
         await self._broadcast_event("presence", {
             "device": self._device_view(rec),
             "transport": transport_name,
@@ -493,10 +652,12 @@ class PearConnectDaemon:
             await self.transports.send_packet(rec.device_id, build_packet(PKT_PEAR_HEALTH_REQ, {}))
             if self.settings.get("sms_sync", True):
                 await self.transports.send_packet(rec.device_id, build_packet(PKT_SMS_REQUEST_CONVERSATIONS, {}))
+            if self.settings.get("calllog_sync", True):
+                await self._request_calllog(rec.device_id)
             if self.settings.get("filesync_enabled", True):
                 await self.filesync.push_manifest(rec.device_id)
 
-    async def _on_packet(self, device_id: str, pkt: dict[str, Any], transport_name: str) -> None:
+    async def _on_packet_impl(self, device_id: str, pkt: dict[str, Any], transport_name: str) -> None:
         ptype = pkt.get("type", "")
         body = pkt.get("body", {})
         rec = self.registry.get(device_id)
@@ -760,6 +921,13 @@ class PearConnectDaemon:
                 await self._broadcast_event("sms_updated", {"device_id": device_id, "count": n})
             return
 
+        if ptype == PKT_PEAR_CALLLOG:
+            if self.settings.get("calllog_sync", True):
+                n = self.calllog.ingest(device_id, body.get("calls") or [])
+                if n:
+                    await self._broadcast_event("calllog_updated", {"device_id": device_id, "count": n})
+            return
+
         if ptype == PKT_TELEPHONY:
             self._popup_call(device_id, rec.name, body)
             await self._broadcast_event("telephony", {
@@ -829,6 +997,8 @@ class PearConnectDaemon:
         await self.transports.send_packet(rec.device_id, build_packet(PKT_PEAR_HEALTH_REQ, {}))
         if self.settings.get("sms_sync", True):
             await self.transports.send_packet(rec.device_id, build_packet(PKT_SMS_REQUEST_CONVERSATIONS, {}))
+        if self.settings.get("calllog_sync", True):
+            await self._request_calllog(rec.device_id)
         if self.settings.get("filesync_enabled", True):
             await self.filesync.push_manifest(rec.device_id)
         await self._broadcast_event("device_paired", self._device_view(rec))
@@ -1073,6 +1243,7 @@ class PearConnectDaemon:
             pairing_verification_code(self.local_fp, rec.cert_fingerprint)
             if rec.cert_fingerprint else ""
         )
+        status, reason = self._device_status(rec, bool(ts))
         return {
             **rec.to_dict(),
             "online": bool(ts),
@@ -1085,6 +1256,8 @@ class PearConnectDaemon:
             "hotspot_psk": "",
             "hotspot_saved": bool(rec.hotspot_psk),
             "media_prefs": self._media_prefs(rec),
+            "status": status,
+            "offline_reason": reason,
         }
 
     # --------------------------------------------------------------- JSON-RPC IPC
@@ -1108,6 +1281,8 @@ class PearConnectDaemon:
                     req = json.loads(line.decode("utf-8"))
                 except ValueError:
                     continue
+                if not isinstance(req, dict):
+                    continue
                 if req.get("method") == "subscribe":
                     subscribed = True
                     self._subscribers.add(writer)
@@ -1128,7 +1303,7 @@ class PearConnectDaemon:
             except OSError:
                 pass
 
-    async def dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:
+    async def _dispatch_rpc_impl(self, method: str, params: dict[str, Any]) -> Any:
         if method == "status":
             return {
                 "service": "PearConnect",
@@ -1508,6 +1683,11 @@ class PearConnectDaemon:
                     "threadID": tid, "numberToRequest": 300,
                 }))
             return self.sms.get_thread(did, tid, limit=500)
+        if method == "call_log":
+            return self.calllog.list(params.get("device_id", ""), params.get("limit", 500), params.get("query", ""))
+        if method == "sync_calllog":
+            did = params.get("device_id", "")
+            return {"ok": await self._request_calllog(did, full=bool(params.get("full")))}
         if method == "sync_sms":
             did = params.get("device_id", "")
             ok = await self.transports.send_packet(did, build_packet(PKT_SMS_REQUEST_CONVERSATIONS, {}))

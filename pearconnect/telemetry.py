@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable
 from .protocol import DATA_DIR
 
 MESSAGES_DB = DATA_DIR / "messages.db"
+CALLLOG_DB = DATA_DIR / "calllog.db"
 
 
 def collect_local_health() -> dict[str, Any]:
@@ -353,3 +354,70 @@ def set_system_clipboard(text: str) -> None:
             disp.get_clipboard().set(text)
     except Exception:
         pass
+
+
+CALL_TYPES = {1: "incoming", 2: "outgoing", 3: "missed", 4: "voicemail", 5: "rejected", 6: "blocked", 7: "answered_elsewhere"}
+
+
+class CallLogStore:
+    """Append-only phone call history. Rows are never deleted when the phone's log is cleared."""
+
+    def __init__(self, db_path: Path = CALLLOG_DB):
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._conn() as c:
+            c.execute(
+                """
+                CREATE TABLE IF NOT EXISTS calls (
+                    device_id TEXT NOT NULL,
+                    date_ms INTEGER NOT NULL,
+                    number TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    duration INTEGER NOT NULL DEFAULT 0,
+                    call_type INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (device_id, date_ms, number)
+                )
+                """
+            )
+
+    def _conn(self) -> sqlite3.Connection:
+        c = sqlite3.connect(str(self.db_path))
+        c.row_factory = sqlite3.Row
+        return c
+
+    def ingest(self, device_id: str, calls: list[dict[str, Any]]) -> int:
+        """Insert new calls; refresh name/duration/type of known ones. Returns rows newly added."""
+        added = 0
+        with self._conn() as c:
+            for k in calls:
+                try:
+                    row = (device_id, int(k["date"]), str(k.get("number") or ""), str(k.get("name") or ""),
+                           int(k.get("duration") or 0), int(k.get("type") or 1))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                cur = c.execute("INSERT OR IGNORE INTO calls VALUES (?, ?, ?, ?, ?, ?)", row)
+                if cur.rowcount:
+                    added += 1
+                else:
+                    c.execute(
+                        "UPDATE calls SET name = CASE WHEN ? != '' THEN ? ELSE name END, duration = ?, call_type = ? "
+                        "WHERE device_id = ? AND date_ms = ? AND number = ?",
+                        (row[3], row[3], row[4], row[5], device_id, row[1], row[2]),
+                    )
+        return added
+
+    def latest(self, device_id: str) -> int:
+        with self._conn() as c:
+            r = c.execute("SELECT MAX(date_ms) FROM calls WHERE device_id = ?", (device_id,)).fetchone()
+        return int(r[0] or 0)
+
+    def list(self, device_id: str = "", limit: int = 500, query: str = "") -> list[dict[str, Any]]:
+        sql, args = "SELECT * FROM calls WHERE 1=1", []
+        if device_id:
+            sql += " AND device_id = ?"; args.append(device_id)
+        if query:
+            sql += " AND (number LIKE ? OR name LIKE ?)"; args += [f"%{query}%"] * 2
+        sql += " ORDER BY date_ms DESC LIMIT ?"; args.append(max(1, min(int(limit), 100_000)))
+        with self._conn() as c:
+            rows = c.execute(sql, args).fetchall()
+        return [{**dict(r), "kind": CALL_TYPES.get(r["call_type"], "other")} for r in rows]
