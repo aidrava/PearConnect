@@ -1,0 +1,15 @@
+[package]
+name = "pearconnect-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "pearconnect-cli-rs"
+path = "src/main.rs"
+
+[dependencies]
+pearconnect-core = { path = "../core" }
+serde_json = { version = "1", features = ["preserve_order"] }
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+anyhow = "1"

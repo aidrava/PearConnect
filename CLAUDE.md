@@ -31,3 +31,10 @@
 - Camera latency: MJPEG frames bypass the shared feed queue (single latest-frame slot + own thread); gst has a leaky 1-buffer queue; phone MediaSocket sets tcpNoDelay. Don't reintroduce buffering.
 - Sensor toggles (sensors_off, camera_access, mic_access): camera/mic go over adb `cmd sensor_privacy` when exactly one USB-debugging phone is attached, else the phone flips QS tiles via accessibility. "Sensors Off" is a developer QS tile only (no adb command).
 
+
+## Rust port (branch RustiFied, rust/)
+- Drop-in replacement for the Python daemon + CLI; contract in rust/PORTING.md, feature-crate API in rust/FEATURES_API.md. Python GTK app talks to either daemon over the same socket.
+- Crates: core (protocol, tls [openssl: rustls rejects phones' odd self-signed certs], transports, daemon, ipc, dbus), features (stores, filesync/PearDrop, media, nmcli/BlueZ, notify), pearconnectd (bin pearconnectd-rs), cli (bin pearconnect-cli-rs).
+- Build/check: `cd rust && ~/.cargo/bin/cargo build --release && ~/.cargo/bin/cargo clippy --workspace --all-targets -- -D warnings && ~/.cargo/bin/cargo test --workspace`
+- Try it live: `systemctl --user stop pearconnect.service; rust/target/release/pearconnectd-rs` … then kill it by PID and `systemctl --user start pearconnect.service`.
+- Verified live: USB auto-connect + app relaunch, list_devices, calls, SMS, health, subscribe. Unverified: LAN TLS, relay, pairing, PearDrop/filesync, camera/mic, hotspot, popups.
